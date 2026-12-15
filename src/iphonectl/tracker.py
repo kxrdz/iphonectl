@@ -89,7 +89,13 @@ class PointerTracker:
     def _settled(self, expect_change: bool = True) -> Frame:
         c = self.cfg
         f = self.frames.wait_settled(
-            self.last_action, c.latency_floor, c.quiet, c.max_wait, expect_change
+            self.last_action,
+            c.latency_floor,
+            c.quiet,
+            c.max_wait,
+            expect_change,
+            change_px=c.settle_threshold(),
+            size=(c.screen_w, c.screen_h),
         )
         if f is None:
             raise VisionError("no mirrored frames are arriving")

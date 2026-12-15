@@ -50,6 +50,9 @@ config `~/.config/iphone-control/config.json` (shared with the prototype). Env o
 7. The big grey circle bottom right is the AssistiveTouch button, not the pointer.
 8. Keyboard layout on the iPhone must be US.
 9. The iPhone only sends frames when the screen changes: "no new frame" = "no change".
+   But small animations (the Clock icon's second hand) stream ~21 fps constantly, so
+   the frame wait counts only significantly changed frames (`settle_pixels`, auto ≈
+   half a pointer ring; `1` = every frame counts).
 
 ## Testing
 `make check` must pass (ruff, format, shellcheck, openspec validate, mypy --strict, pytest).

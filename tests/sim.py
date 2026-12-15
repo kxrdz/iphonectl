@@ -53,6 +53,7 @@ class SimPhone:
         seed: int = 7,
         background: np.ndarray | None = None,
         visible: bool = True,
+        animation: bool = False,
     ) -> None:
         self.frames = frames
         self.x, self.y = start
@@ -61,16 +62,39 @@ class SimPhone:
         self.bg = ui_background() if background is None else background
         self.visible = visible
         self.moves: list[tuple[int, int]] = []
+        self._render_lock = threading.Lock()
+        self.animation = animation
+        self._anim_step = 0
+        self._stop = threading.Event()
+        self._anim: threading.Thread | None = None
         self.publish()
+        if animation:
+            self._anim = threading.Thread(target=self._animate, name="sim-anim", daemon=True)
+            self._anim.start()
+
+    def _animate(self) -> None:
+        """A small grey patch moving back and forth (like the Clock icon), 20 fps."""
+        while not self._stop.wait(0.05):
+            self._anim_step += 1
+            self.publish()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._anim is not None:
+            self._anim.join()
 
     def render(self) -> np.ndarray:
         img = self.bg.copy()
+        if self.animation:
+            ax = 155 + abs(self._anim_step % 20 - 10)  # 10x10 patch around (160, 520)
+            img[515:525, ax : ax + 10] = (200, 200, 200)
         if self.visible:
             draw_ring(img, self.x, self.y)
         return img
 
     def publish(self) -> None:
-        self.frames.publish(points=self.render())
+        with self._render_lock:  # pointer moves and animation frames do not interleave
+            self.frames.publish(points=self.render())
 
     def move(self, dx: int, dy: int) -> None:
         self.moves.append((dx, dy))

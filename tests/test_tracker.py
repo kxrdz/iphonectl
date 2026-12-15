@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
+from typing import Any
 
 import pytest
 
 from iphonectl.config import Config
-from iphonectl.frames import FrameSource, VisionError
+from iphonectl.frames import Frame, FrameSource, VisionError
 from iphonectl.tracker import PointerTracker
 from sim import SimPhone, fast_timing
 
@@ -72,3 +75,61 @@ def test_bench_returns_runs_without_clicks() -> None:
     assert len(runs) == 3
     assert all(r["error"] <= 8 for r in runs)
     assert all(isinstance(m, tuple) for m in phone.moves)  # only moves reached the phone
+
+
+# ------------------------------------------------------------ small animation on screen
+
+
+class TimedFrames(FrameSource):
+    """FrameSource that records how long every wait_settled took."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waits: list[float] = []
+
+    def wait_settled(self, *args: Any, **kwargs: Any) -> Frame | None:
+        t = time.time()
+        try:
+            return super().wait_settled(*args, **kwargs)
+        finally:
+            self.waits.append(time.time() - t)
+
+
+def run_with_animation(
+    cfg: Config, targets: list[tuple[int, int]]
+) -> tuple[list[float], list[tuple[float, float]]]:
+    """go_to each target with the default timing while the sim animates; waits, errors."""
+    threads = threading.active_count()
+    frames = TimedFrames()
+    phone = SimPhone(frames, animation=True)
+    try:
+        trk = PointerTracker(cfg, phone, frames)
+        errors = []
+        for tx, ty in targets:
+            r = trk.go_to(tx, ty)
+            errors.append((r.error, math.hypot(phone.x - tx, phone.y - ty)))
+    finally:
+        phone.stop()
+    deadline = time.time() + 1  # Timer threads of the last publish finish quickly
+    while threading.active_count() > threads and time.time() < deadline:
+        time.sleep(0.01)
+    assert threading.active_count() == threads  # the animation thread is gone
+    return frames.waits, errors
+
+
+def test_small_animation_does_not_slow_down_moves() -> None:
+    cfg = Config()  # default timing: floor 0.15, quiet 0.10, max_wait 1.2
+    waits, errors = run_with_animation(cfg, [(300, 700), (80, 150), (200, 430)])
+    assert waits
+    assert max(waits) < cfg.max_wait / 2
+    for measured, real in errors:
+        assert measured <= cfg.tol
+        assert real <= cfg.tol + 2
+
+
+def test_old_behaviour_waits_for_max_wait_with_animation() -> None:
+    cfg = Config()
+    cfg.settle_pixels = 1  # every changed frame counts, as before
+    waits, _ = run_with_animation(cfg, [(300, 700)])
+    assert waits
+    assert min(waits) >= cfg.max_wait - 0.02
