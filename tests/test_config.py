@@ -59,3 +59,11 @@ def test_save_roundtrip_atomic(tmp_path: Path) -> None:
     cm.save(cfg, p)
     assert cm.load(p).gain_x == 1.3
     assert [f.name for f in p.parent.iterdir()] == ["c.json"]  # no temp files left
+
+
+def test_find_serial_port_falls_back_when_missing() -> None:
+    from iphonectl.paths import find_serial_port
+
+    port = find_serial_port("/dev/does-not-exist")
+    assert port.startswith("/dev/")
+    assert find_serial_port(__file__) == __file__  # an existing path is kept

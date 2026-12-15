@@ -45,6 +45,7 @@ def _serial_fix(error: str, port: str) -> str:
             group = grp.getgrgid(Path(port).stat().st_gid).gr_name
         except (OSError, KeyError):
             group = "uucp"
+        port = paths.find_serial_port(port)
         return "the daemon has no access to the port: " + _group_fix(group)
     if "No such file" in error:
         return "plug in the ESP32 (USB data cable); check `ls /dev/ttyUSB*`"
@@ -115,7 +116,7 @@ def run_checks() -> list[Check]:
         checks.append(Check("daemon", False, str(e), "iphonectl daemon"))
 
     # Serial device and permissions
-    port = Path(cfg.port)
+    port = Path(paths.find_serial_port(cfg.port))
     if not port.exists():
         checks.append(
             Check(

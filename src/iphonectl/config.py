@@ -24,7 +24,7 @@ class ConfigError(ValueError):
 @dataclass
 class Config:
     # Hardware
-    port: str = "/dev/ttyUSB0"
+    port: str = "auto"  # or a path; a missing path falls back to auto-detection
     baud: int = 115200
     # Screen in iPhone points (iPhone 15 Pro, portrait)
     screen_w: int = 393

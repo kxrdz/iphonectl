@@ -22,8 +22,14 @@ test:
 firmware:
 	cd firmware && uvx platformio run
 
+# Stable path of the ESP32 (survives ttyUSB0 -> ttyUSB1 renumbering)
+PORT ?= $(firstword $(wildcard /dev/serial/by-id/*) $(wildcard /dev/ttyUSB*))
+
 firmware-upload:  # stop the daemon first: it holds the port
-	cd firmware && uvx platformio run -t upload --upload-port /dev/ttyUSB0
+	@test -n "$(PORT)" || { echo "no ESP32 serial port found (USB cable?)"; exit 1; }
+	@test -w "$(PORT)" || { echo "no write access to $(PORT): run 'newgrp uucp' or log out and in"; exit 1; }
+	-systemctl --user stop iphone-hid 2>/dev/null
+	cd firmware && uvx platformio run -t upload --upload-port "$(PORT)"
 
 install:
 	./scripts/install.sh

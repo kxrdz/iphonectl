@@ -98,7 +98,7 @@ shows errors or many wiggles, raise them again.
 
 | key | default | meaning |
 |---|---|---|
-| `port` | `/dev/ttyUSB0` | ESP32 serial device |
+| `port` | `auto` | ESP32 serial device; `auto` = stable /dev/serial/by-id link |
 | `scale_x`, `scale_y` | 1.4, 1.34 | mouse counts per point (short moves) |
 | `gain_x`, `gain_y` | learned | overshoot of long moves (≥ 60 pt) |
 | `step`, `delay`, `clickms` | 10, 15, 60 | firmware pacing; changing step/delay changes the scales |

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from .config import Config
+from .paths import find_serial_port
 
 log = logging.getLogger("iphonectl.serial")
 
@@ -37,7 +38,7 @@ def open_serial(cfg: Config) -> Port:
     import serial  # pyserial
 
     s = serial.Serial()
-    s.port = cfg.port
+    s.port = find_serial_port(cfg.port)
     s.baudrate = cfg.baud
     s.timeout = 0.2
     s.dtr = False
@@ -70,7 +71,7 @@ class SerialLink:
                 break
         port.reset_input_buffer()
         self._port = port
-        log.info("port %s open", self.cfg.port)
+        log.info("port %s open", find_serial_port(self.cfg.port))
         self._setup()
 
     def _setup(self) -> None:
@@ -121,7 +122,7 @@ class SerialLink:
                     self._open()
                 except Exception as e:  # noqa: BLE001 - report any open failure
                     self.close()
-                    return f"ERR port {self.cfg.port} not usable: {e}"
+                    return f"ERR port {find_serial_port(self.cfg.port)} not usable: {e}"
             try:
                 answer = self._xfer(line)
                 if self._need_setup:
