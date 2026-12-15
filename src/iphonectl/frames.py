@@ -89,28 +89,33 @@ class Frame:
         points: Image | None = None,
     ) -> None:
         self.seq, self.t, self._data = seq, t, data
-        self._points = points
+        self._source = points  # already at point resolution (simulator)
+        self._points: dict[tuple[int, int], Image] = {}
+        if points is not None:
+            self._points[(points.shape[1], points.shape[0])] = points
         self._lock = threading.Lock()
 
     def image(self) -> PILImage:
         if self._data is None:
             from PIL import Image
 
-            assert self._points is not None
-            return Image.fromarray(self._points.astype("uint8"), "RGB")
+            assert self._source is not None
+            return Image.fromarray(self._source.astype("uint8"), "RGB")
         return decode(self._data)
 
     def points(self, screen_w: int, screen_h: int) -> Image:
-        """Phone area at point resolution (H, W, 3) int16. Cached."""
+        """Phone area at point resolution (H, W, 3) int16. Cached per size (the
+        size changes when the daemon switches to another phone)."""
         with self._lock:
-            if self._points is None:
+            pts = self._points.get((screen_w, screen_h))
+            if pts is None:
                 import numpy as np
                 from PIL import Image
 
                 img = crop_phone(self.image(), screen_w, screen_h)
                 img = img.resize((screen_w, screen_h), Image.Resampling.BILINEAR)
-                self._points = np.asarray(img, dtype=np.int16)
-            return self._points
+                pts = self._points[(screen_w, screen_h)] = np.asarray(img, dtype=np.int16)
+            return pts
 
 
 class FrameSource:
@@ -146,7 +151,7 @@ class FrameSource:
         max_wait: float,
         expect_change: bool = False,
         change_px: int | None = None,
-        size: tuple[int, int] = (393, 852),
+        size: tuple[int, int] | None = None,
     ) -> Frame | None:
         """Newest frame once the screen has settled after an action at t_action.
 
@@ -157,8 +162,11 @@ class FrameSource:
 
         change_px=None: every new frame is significant (arrival only, no decoding).
         Otherwise a frame is significant if at least `change_px` pixels changed
-        against the frame examined before it, compared at point resolution `size`.
+        against the frame examined before it, compared at point resolution `size`
+        (the phone's screen in points; required with change_px).
         """
+        if change_px is not None and size is None:
+            raise ValueError("wait_settled: change_px needs the screen size")
         deadline = t_action + max_wait
         # Baseline: the newest frame from before the action (frames that arrived
         # between the action and this call are then compared like later ones).
@@ -183,6 +191,7 @@ class FrameSource:
                 significant = (
                     change_px is None
                     or prev is None
+                    or size is None
                     or changed_pixels(prev.points(*size), f.points(*size)) >= change_px
                 )
                 if significant:

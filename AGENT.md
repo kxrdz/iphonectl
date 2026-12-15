@@ -1,18 +1,20 @@
 # Controlling the iPhone: guide for AI agents
 
-A real iPhone 15 Pro (the owner's own phone, with real data) is controlled through
+A real iPhone (the owner's own phone, with real data) is controlled through
 an ESP32 (Bluetooth mouse + keyboard). The screen comes in via AirPlay.
 Use the MCP tools (`iphonectl mcp`) or the `iphonectl` command.
 
 ## Before you start
 ```
-iphonectl status        # must say: connected yes
+iphonectl status        # must say: connected yes, and name the phone
 ```
 On "daemon is not running", "no mirrored frame" or "not connected": stop and tell the human.
 `iphonectl doctor` explains what is wrong.
 
 ## Coordinates
-- iPhone **points**, origin top left, portrait, **393 × 852**.
+- iPhone **points** of the active phone, origin top left, portrait. The size depends
+  on the model (393 × 852 on an iPhone 15 Pro); `iphonectl status` and every MCP
+  screenshot state it.
 - `iphonectl screenshot /tmp/iphone.png --points --grid 50` (or the MCP `screenshot`
   tool) gives an image of exactly that size: **image pixel = tap coordinate**.
 

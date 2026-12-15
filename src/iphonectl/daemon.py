@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as config_mod
-from . import paths
+from . import devices, paths
 from .config import Config, ConfigError
 from .device import Device
 from .frames import FrameSource, FrameWatcher, VisionError
@@ -37,38 +37,110 @@ class DaemonRunningError(Exception):
     pass
 
 
+class PhoneUnknownError(Exception):
+    """No phone profile: the screen size and calibration are unknown."""
+
+
 class ConfigFollower:
-    """Reloads the config when the file changes; saves learned values."""
+    """Keeps the effective config (machine config + active phone's profile) current.
 
-    def __init__(self, cfg: Config, path: Path) -> None:
-        self.cfg, self.path = cfg, path
-        self._mtime = self._stat()
+    Before each request it checks the config file, the active marker, the active
+    profile and the mirror's client file; when one changed it resolves again,
+    which switches to a newly mirroring phone (and migrates old per-phone values
+    from config.json). Learned values are written to the active profile only.
+    """
 
-    def _stat(self) -> float:
-        try:
-            return self.path.stat().st_mtime
-        except FileNotFoundError:
-            return 0.0
+    def __init__(self, cfg: Config, store: devices.Store | None = None) -> None:
+        self.cfg = cfg
+        self.store = store or devices.Store()
+        self.res: devices.Resolved | None = None
+        self.on_switch: Callable[[], None] | None = None  # e.g. forget the pointer
+        self._sig: tuple[float, ...] | None = None
+
+    @property
+    def problem(self) -> str | None:
+        """Why pointer and screen requests cannot run now (None = they can)."""
+        return self.res.problem if self.res is not None else devices.NO_PROFILE
+
+    @property
+    def device_id(self) -> str | None:
+        p = self.res.profile if self.res is not None else None
+        return p.device_id if p is not None else None
 
     def refresh(self) -> bool:
-        """Reload if the file changed on disk. True if something changed."""
-        m = self._stat()
-        if m == self._mtime:
+        """Resolve again if a watched file changed. True if something changed."""
+        sig = self.store.mtimes()
+        if sig == self._sig:
             return False
-        self._mtime = m
+        before = self.device_id
         try:
-            new = config_mod.load(self.path)
-        except ConfigError as e:
+            res = devices.resolve(self.store, apply=True)
+        except (ConfigError, OSError) as e:
             log.warning("config not reloaded: %s", e)
+            self._sig = sig
             return False
-        for k, v in new.to_dict().items():
+        self._sig = self.store.mtimes()  # resolve may have written files
+        self.res = res
+        for k, v in res.cfg.to_dict().items():
             setattr(self.cfg, k, v)
-        log.info("config reloaded from %s", self.path)
+        if res.migrated:
+            log.info("per-phone values from %s moved into the profile", self.store.config_path)
+        if res.profile is not None:
+            log.info("active phone: %s", res.profile.label)
+        elif res.problem:
+            log.warning("%s", res.problem)
+        if self.device_id != before and before is not None:
+            log.info("switched phone: forgetting the pointer position")
+            if self.on_switch:
+                self.on_switch()
         return True
 
-    def save(self, cfg: Config) -> None:
-        config_mod.save(cfg, self.path)
-        self._mtime = self._stat()
+    def learned(self, cfg: Config) -> None:
+        """Store values the tracker learned (gain, pointer size) for the active phone."""
+        keys = ("gain_x", "gain_y", "pointer_d")
+        res = self.res
+        try:
+            if res is not None and res.profile is not None:
+                for k in keys:
+                    setattr(res.profile, k, getattr(cfg, k))
+                self.store.save(res.profile)
+            elif res is not None and res.source == "legacy":  # not migrated yet
+                machine, legacy = config_mod.read(self.store.config_path, warn=False)
+                for k in keys:
+                    setattr(machine, k, getattr(cfg, k))
+                config_mod.save(machine, self.store.config_path, keep=(*legacy, *keys))
+            else:
+                return
+        except (ConfigError, OSError) as e:
+            log.warning("learned values not saved: %s", e)
+            return
+        self._sig = self.store.mtimes()
+
+    def save_calibration(self, values: dict[str, float]) -> devices.Profile:
+        """Write calibrated values into the active profile (with a timestamp)."""
+        res = self.res
+        if res is None or res.profile is None:
+            raise ValueError(self.problem or devices.NO_PROFILE)
+        p = res.profile
+        for k, v in values.items():
+            setattr(p, k, v)
+        p.calibrated = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.store.save(p)
+        self._sig = self.store.mtimes()
+        for k, v in values.items():
+            setattr(self.cfg, k, v)
+        return p
+
+    def status(self) -> dict[str, Any]:
+        res = self.res
+        if res is None:
+            return {"device": None, "mirroring": None, "device_problem": self.problem}
+        return {
+            "device": res.device_info(),
+            "mirroring": res.mirroring_info(),
+            "device_problem": res.problem,
+            "mirroring_other": res.mirroring_other,
+        }
 
 
 def _f(req: dict[str, Any], key: str) -> float:
@@ -78,6 +150,19 @@ def _f(req: dict[str, Any], key: str) -> float:
         raise ValueError(f"missing argument {key!r}") from None
     except (TypeError, ValueError):
         raise ValueError(f"argument {key!r} must be a number") from None
+
+
+# Requests that need a known phone (screen size and calibration).
+NEEDS_PHONE = {
+    "tap",
+    "double_tap",
+    "long_press",
+    "point",
+    "where",
+    "swipe",
+    "bench",
+    "calibrate",
+}
 
 
 class Service:
@@ -90,7 +175,7 @@ class Service:
         d = dev
         self.ops: dict[str, Callable[[dict[str, Any]], Any]] = {
             "ping": lambda r: d.ping(),
-            "status": lambda r: d.status(),
+            "status": lambda r: self._status(),
             "tap": lambda r: d.tap(_f(r, "x"), _f(r, "y")),
             "double_tap": lambda r: d.double_tap(_f(r, "x"), _f(r, "y")),
             "long_press": lambda r: d.long_press(_f(r, "x"), _f(r, "y"), r.get("ms")),
@@ -109,7 +194,65 @@ class Service:
             "forget": lambda r: d.tracker.forget(),
             "bench": lambda r: d.bench(int(r.get("n", 10)), r.get("seed")),
             "reload": lambda r: self._reload(),
+            "calibrate": self._calibrate,
+            "frame_check": lambda r: self._frame_check(),
         }
+        self._progress: Callable[[str], None] = lambda msg: None
+
+    def _status(self) -> dict[str, Any]:
+        st = self.dev.status()
+        if self.follower is not None:
+            st.update(self.follower.status())
+        return st
+
+    def problem(self, op: str, req: dict[str, Any]) -> str | None:
+        """Why `op` cannot run without a known phone, or None."""
+        needs = op in NEEDS_PHONE or (op == "secondary" and req.get("x") is not None)
+        if not needs:
+            return None
+        if self.follower is not None:
+            return self.follower.problem
+        return None if self.dev.cfg.screen_w else devices.NO_PROFILE
+
+    def _calibrate(self, req: dict[str, Any]) -> dict[str, Any]:
+        from .calibrate import calibrate
+
+        if self.follower is None or self.follower.device_id is None:
+            raise PhoneUnknownError(
+                "calibration needs a phone profile: run `iphonectl setup` while the phone mirrors"
+            )
+        seed = req.get("seed")
+        result = calibrate(
+            self.dev.tracker,
+            self.follower.save_calibration,
+            self._progress,
+            force=bool(req.get("force")),
+            bench_n=int(req.get("bench", 5)),
+            seed=int(seed) if seed is not None else None,
+        )
+        result["device_id"] = self.follower.device_id
+        return result
+
+    def _frame_check(self) -> dict[str, Any]:
+        """Size of the newest frame and of its content (without black bars)."""
+        from .geometry import content_box
+
+        f = self.dev.frames.latest()
+        if f is None:
+            raise VisionError("no mirrored frames are arriving")
+        img = f.image()
+        box = content_box(img)
+        return {
+            "width": img.width,
+            "height": img.height,
+            "content": list(box) if box else None,
+            "age": round(time.time() - f.t, 1),
+        }
+
+    def _check_phone(self, op: str, req: dict[str, Any]) -> None:
+        problem = self.problem(op, req)
+        if problem:
+            raise PhoneUnknownError(problem)
 
     def _reload(self) -> dict[str, bool]:
         changed = self.follower.refresh() if self.follower else False
@@ -117,19 +260,26 @@ class Service:
             self.dev.link.apply_settings()
         return {"reloaded": changed}
 
-    def handle(self, req: dict[str, Any]) -> dict[str, Any]:
+    def handle(
+        self, req: dict[str, Any], progress: Callable[[str], None] | None = None
+    ) -> dict[str, Any]:
+        """Run one request. `progress` receives lines of long requests (calibrate)."""
         op = req.get("op")
         fn = self.ops.get(op) if isinstance(op, str) else None
         if fn is None:
             return {"ok": False, "kind": "usage", "error": f"unknown op {op!r}"}
         t0 = time.time()
         with self.lock:
+            self._progress = progress or (lambda msg: None)
             try:
                 if self.follower and op != "reload" and self.follower.refresh():
                     with contextlib.suppress(HIDError):
                         self.dev.link.apply_settings()
+                self._check_phone(str(op), req)
                 result = fn(req)
                 answer: dict[str, Any] = {"ok": True, "result": result}
+            except PhoneUnknownError as e:
+                answer = {"ok": False, "kind": "setup", "error": str(e)}
             except NotConnectedError as e:
                 answer = {"ok": False, "kind": "not_connected", "error": str(e)}
             except HIDError as e:
@@ -154,6 +304,12 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class _Handler(socketserver.StreamRequestHandler):
     server: _Server
 
+    def _progress(self, msg: str) -> None:
+        """An intermediate line before the answer: {"progress": "..."}."""
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write((json.dumps({"progress": msg}) + "\n").encode())
+            self.wfile.flush()
+
     def handle(self) -> None:
         for raw in self.rfile:
             line = raw.decode(errors="replace").strip()
@@ -166,7 +322,7 @@ class _Handler(socketserver.StreamRequestHandler):
             except (json.JSONDecodeError, TypeError) as e:
                 answer: dict[str, Any] = {"ok": False, "kind": "usage", "error": str(e)}
             else:
-                answer = self.server.service.handle(req)
+                answer = self.server.service.handle(req, self._progress)
             try:
                 self.wfile.write((json.dumps(answer) + "\n").encode())
                 self.wfile.flush()
@@ -196,7 +352,9 @@ def build(
     follower: ConfigFollower | None = None,
 ) -> Service:
     link = SerialLink(cfg, opener) if opener else SerialLink(cfg)
-    tracker = PointerTracker(cfg, link, frames, on_learn=follower.save if follower else None)
+    tracker = PointerTracker(cfg, link, frames, on_learn=follower.learned if follower else None)
+    if follower is not None:
+        follower.on_switch = tracker.forget
     return Service(Device(cfg, link, frames, tracker), follower)
 
 
@@ -237,9 +395,11 @@ def run(cfg: Config | None = None) -> int:
         datefmt="%H:%M:%S",
         stream=sys.stderr,
     )
-    cfg_path = paths.config_path()
-    cfg = cfg or config_mod.load(cfg_path)
-    follower = ConfigFollower(cfg, cfg_path)
+    cfg = cfg or Config()
+    follower = ConfigFollower(cfg)
+    follower.refresh()
+    if follower.res is None:  # broken config: stop like before profiles existed
+        config_mod.load(follower.store.config_path)
     frames = FrameWatcher(paths.frame_path()).start()
     service = build(cfg, frames, follower=follower)
     sock = paths.socket_path()

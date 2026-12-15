@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 Rect = tuple[int, int, int, int]  # x0, y0, x1, y1 (x1/y1 exclusive)
 
 
@@ -18,6 +20,12 @@ def phone_rect(img_w: int, img_h: int, screen_w: int, screen_h: int) -> Rect:
     h = round(img_w / aspect)  # bars top and bottom
     y0 = (img_h - h) // 2
     return 0, y0, img_w, y0 + h
+
+
+def content_box(img: Any, threshold: int = 8) -> Rect | None:
+    """Box of the non-black content of a PIL image (the phone without black bars;
+    the bars are pure black, so even dark content counts as content)."""
+    return img.convert("L").point(lambda v: 255 if v > threshold else 0).getbbox()  # type: ignore[no-any-return]
 
 
 def clamp(v: float, lo: float, hi: float) -> float:

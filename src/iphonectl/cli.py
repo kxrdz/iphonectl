@@ -12,13 +12,16 @@ from . import __version__
 from .client import Client, DaemonError
 
 EPILOG = """\
-coordinates are iPhone points: origin top left, portrait, 393 x 852.
-`iphonectl screenshot shot.png --points --grid 50` gives an image whose pixels are
-tap coordinates.
+coordinates are points of the active phone's screen, portrait, origin top left
+(`iphonectl status` shows the size). `iphonectl screenshot shot.png --points --grid 50`
+gives an image whose pixels are tap coordinates.
+
+first steps:
+  iphonectl doctor                     check the whole setup
+  iphonectl setup                      set up the phone that is mirroring (moves only)
 
 examples:
-  iphonectl doctor                     check the whole setup
-  iphonectl tap 196 426                tap the screen centre
+  iphonectl tap 196 426                tap at x=196, y=426
   iphonectl longpress 60 120           open an icon's context menu
   iphonectl swipe 196 600 0 -300       scroll content up
   iphonectl type "hello" && iphonectl key ENTER
@@ -47,6 +50,27 @@ def _parser() -> argparse.ArgumentParser:
     add("daemon", "run the daemon (owns the serial port, frames and pointer tracker)")
     add("status", "daemon, ESP32, Bluetooth, firmware and frame status")
     add("doctor", "check the whole setup and print fixes")
+    sp = sub.add_parser(
+        "setup", help="set up and calibrate the phone that is mirroring (moves only, no taps)"
+    )
+    sp.add_argument("--screen", metavar="WxH", help="screen size in points (unknown models)")
+    sp.add_argument(
+        "--device", metavar="ID|NAME", help="a known profile instead of the mirroring phone"
+    )
+    sp.add_argument(
+        "--force", action="store_true", help="keep the new values even if the bench fails"
+    )
+    sp.add_argument("--yes", action="store_true", help="do not wait for Enter before calibrating")
+    sp = sub.add_parser("device", help="phone profiles: list, show, use, forget")
+    dsub = sp.add_subparsers(dest="action", required=True, metavar="action")
+    dsub.add_parser("list", help="all profiles (* = active, M = mirroring)")
+    for name, help_ in (
+        ("show", "one profile (default: the active one)"),
+        ("use", "make a profile active (by name or deviceID)"),
+        ("forget", "delete a profile"),
+    ):
+        dp = dsub.add_parser(name, help=help_)
+        dp.add_argument("which", nargs="?" if name == "show" else None, metavar="ID|NAME")
     add("ping", "ping the ESP32 through the daemon")
     add("tap", "tap at X Y", "x", "y")
     add("doubletap", "double tap at X Y", "x", "y")
@@ -71,7 +95,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("line", nargs="+")
     sp = sub.add_parser("screenshot", help="save the iPhone screen as PNG")
     sp.add_argument("file", nargs="?", default="iphone.png")
-    sp.add_argument("--points", action="store_true", help="scale to 393x852 (pixel = point)")
+    sp.add_argument(
+        "--points", action="store_true", help="scale to the phone's size in points (pixel = point)"
+    )
     sp.add_argument("--grid", type=int, default=0, metavar="N", help="grid every N points")
     sp = sub.add_parser("bench", help="point at N random targets, report speed and error")
     sp.add_argument("n", type=int, nargs="?", default=10)
@@ -101,21 +127,26 @@ def _fmt_go(r: dict[str, Any]) -> str:
 
 def _cmd_config(args: argparse.Namespace) -> int:
     from . import config as config_mod
-    from . import paths
+    from . import devices
 
-    cfg = config_mod.load()
+    store = devices.Store()
+    res = devices.resolve(store)
+    cfg = res.cfg
     if args.key is None:
         print(json.dumps(cfg.to_dict(), indent=2))
-        print(f"# {paths.config_path()}", file=sys.stderr)
+        print(f"# machine: {store.config_path}", file=sys.stderr)
+        if res.profile is not None:
+            print(f"# per phone: {store.profile_path(res.profile.device_id)}", file=sys.stderr)
+        elif res.problem:
+            print(f"# per phone: {res.problem}", file=sys.stderr)
         return 0
     if args.value is None:
         if args.key not in config_mod.Config.field_names():
             raise config_mod.ConfigError(f"unknown key {args.key!r}")
         print(getattr(cfg, args.key))
         return 0
-    cfg.set(args.key, args.value)
-    config_mod.save(cfg)
-    print(f"{args.key} = {getattr(cfg, args.key)}")
+    value, path = devices.set_value(store, args.key, args.value)
+    print(f"{args.key} = {value}  ({path})")
     try:
         with Client(timeout=10) as c:
             c.reload()
@@ -126,11 +157,78 @@ def _cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reload_daemon() -> None:
+    try:
+        with Client(timeout=10) as c:
+            c.reload()
+    except DaemonError:
+        pass  # not running: it reads the files when it starts
+
+
+def _cmd_device(args: argparse.Namespace) -> int:
+    from . import devices
+    from .config import ConfigError
+
+    store = devices.Store()
+    res = devices.resolve(store, warn=False)
+    active = res.profile.device_id if res.profile else None
+    mirroring = res.client.device_id if res.client else None
+    if args.action == "list":
+        profiles = store.profiles()
+        if args.json:
+            print(json.dumps([p.to_dict() for p in profiles]))
+            return 0
+        if not profiles:
+            print(f"no profiles yet. {devices.NO_PROFILE}")
+            return 0
+        for p in profiles:
+            mark = ("*" if p.device_id == active else " ") + (
+                "M" if p.device_id == mirroring else " "
+            )
+            cal = f"calibrated {p.calibrated}" if p.calibrated else "not calibrated"
+            print(f"{mark} {p.device_id}  {p.label}  {cal}")
+        print("(* = active, M = mirroring)")
+        if res.mirroring_other:
+            print(f"warning: {_other_warning(res)}")
+        return 0
+    if args.action == "show":
+        shown = store.find(args.which) if args.which else res.profile
+        if shown is None:
+            raise ConfigError(res.problem or devices.NO_PROFILE)
+        print(json.dumps(shown.to_dict(), indent=2))
+        print(f"# {store.profile_path(shown.device_id)}", file=sys.stderr)
+        return 0
+    p = store.find(args.which)
+    if args.action == "use":
+        store.set_active(p.device_id)
+        _reload_daemon()
+        print(f"active: {p.label}")
+        if mirroring and mirroring != p.device_id:
+            print(f"warning: {_other_warning(devices.resolve(store, warn=False))}")
+        return 0
+    store.forget(p.device_id)
+    _reload_daemon()
+    print(f"forgot {p.label}")
+    return 0
+
+
+def _other_warning(res: Any) -> str:
+    return (
+        f"the active profile ({res.profile.label}) is not the phone that is mirroring "
+        f"({res.client.name}): pointing uses the wrong screen. Mirror from the active phone, "
+        "or run `iphonectl device use` with the mirroring one"
+    )
+
+
 def _cmd_screenshot(args: argparse.Namespace) -> int:
-    from . import config as config_mod
+    from . import devices
+    from .config import ConfigError
     from .screen import screenshot
 
-    cfg = config_mod.load()
+    res = devices.resolve(devices.Store(), warn=False)
+    if res.problem:
+        raise ConfigError(res.problem)
+    cfg = res.cfg
     img = screenshot(cfg.screen_w, cfg.screen_h, points=args.points, grid=args.grid)
     img.save(args.file)
     _print(
@@ -176,6 +274,20 @@ def _cmd_status(args: argparse.Namespace, c: Client) -> int:
     age = st.get("frame_age")
     print(f"frame age   {'no frames' if age is None else f'{age} s'}")
     print(f"pointer     {st.get('pointer') or 'unknown'}")
+    dev = st.get("device")
+    if dev:
+        w, h = dev["screen"]
+        kind = dev.get("model_name") or dev.get("model") or "unknown model"
+        cal = f"calibrated {dev['calibrated']}" if dev.get("calibrated") else "NOT calibrated"
+        print(f"phone       {dev['name']} ({kind}, {w}x{h} points), {cal}")
+    else:
+        print(f"phone       none: {st.get('device_problem') or 'unknown'}")
+    mir = st.get("mirroring")
+    print(f"mirroring   {f'{mir["name"]} ({mir["model"]})' if mir else 'no phone recorded'}")
+    if st.get("mirroring_other"):
+        print("warning     the active phone is not the one mirroring (see `iphonectl device list`)")
+    elif dev and not dev.get("calibrated"):
+        print("hint        run `iphonectl setup` to calibrate this phone (moves only)")
     return 0 if st.get("connected") else 1
 
 
@@ -192,6 +304,12 @@ def run(argv: Sequence[str] | None = None) -> int:
         return doctor_main()
     if cmd == "config":
         return _cmd_config(args)
+    if cmd == "setup":
+        from .phone_setup import run as run_setup
+
+        return run_setup(args)
+    if cmd == "device":
+        return _cmd_device(args)
     if cmd == "screenshot":
         return _cmd_screenshot(args)
     if cmd == "view":
@@ -253,10 +371,11 @@ def run(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> None:
     from .config import ConfigError
     from .frames import VisionError
+    from .phone_setup import SetupError
 
     try:
         code = run(argv)
-    except (DaemonError, ConfigError, VisionError) as e:
+    except (DaemonError, ConfigError, VisionError, SetupError) as e:
         print(f"Error: {e}", file=sys.stderr)
         code = 1
     except KeyboardInterrupt:

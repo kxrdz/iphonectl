@@ -112,11 +112,12 @@ class PointerTracker:
         """Current pointer position via a wiggle (always measures, ignores memory)."""
         c = self.cfg
         first = -1 if hint_x is not None and hint_x > c.screen_w / 2 else 1
+        wiggle = self.wiggle_counts()
         for direction in (first, -first, first):
             self.stats.wiggles += 1
-            self._move(direction * c.wiggle, 0)  # away
+            self._move(direction * wiggle, 0)  # away
             b = self._settled()
-            self._move(-direction * c.wiggle, 0)  # back
+            self._move(-direction * wiggle, 0)  # back
             f = self._settled()
             bp, fp = self._pts(b), self._pts(f)
             pair = vision.pointer_pair_red(bp, fp, -direction, c.pointer_d)
@@ -125,7 +126,9 @@ class PointerTracker:
                 p, dot = vision.ring_centre(fp, bp, new, c.pointer_d)
                 # Learn the size only from a box that is the pointer alone (red UI
                 # that changed under the pointer can merge into it).
-                if dot is not None and vision.clean_ring(new, dot, c.screen_w, c.screen_h):
+                if dot is not None and vision.clean_ring(
+                    new, dot, c.screen_w, c.screen_h, c.pointer_d
+                ):
                     self._learn_size(dot.ring_d)
                 self._remember(p, f)
                 return p
@@ -137,6 +140,12 @@ class PointerTracker:
             "pointer not found. Check on the iPhone: AssistiveTouch on; Pointer Control: "
             "colour Red, 'Automatically Hide Pointer' off; Screen Mirroring running"
         )
+
+    def wiggle_counts(self) -> int:
+        """Wiggle length in counts: the configured one, longer for a large pointer
+        (the two rings must not overlap)."""
+        c = self.cfg
+        return max(c.wiggle, round(1.2 * c.pointer_d * c.scale_x))
 
     def _known_position(self) -> tuple[float, float]:
         if self.pos is not None and time.time() - self.pos_t < POS_TTL:

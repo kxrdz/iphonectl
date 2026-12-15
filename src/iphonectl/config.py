@@ -1,4 +1,10 @@
-"""Settings: one JSON file, typed and validated."""
+"""Settings, typed and validated.
+
+Machine settings live in one JSON file (`config.json`); per-phone settings
+(`PHONE_KEYS`) live in one device profile per phone (see `devices.py`). The
+daemon and the actions read one merged `Config`: machine values with the active
+phone's profile on top.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,10 @@ from . import paths
 # Keys the prototype wrote that this version no longer uses. Ignored silently.
 LEGACY_KEYS = {"offset_x", "offset_y", "anchor_x", "anchor_y", "push_n", "vision", "settle"}
 
+# Keys that belong to one phone: stored in its device profile, not in config.json.
+# An old config.json that still holds them is migrated into the first profile.
+PHONE_KEYS = ("screen_w", "screen_h", "scale_x", "scale_y", "gain_x", "gain_y", "pointer_d")
+
 
 class ConfigError(ValueError):
     """A setting has an invalid value."""
@@ -27,15 +37,19 @@ class Config:
     # Hardware
     port: str = "auto"  # or a path; a missing path falls back to auto-detection
     baud: int = 115200
-    # Screen in iPhone points (iPhone 15 Pro, portrait)
-    screen_w: int = 393
-    screen_h: int = 852
-    # Mouse counts per point for short, paced moves (fixed, measured once)
+    # --- per phone (PHONE_KEYS), from the active device profile
+    # Screen in points, portrait; 0 = no phone known yet
+    screen_w: int = 0
+    screen_h: int = 0
+    # Mouse counts per point for short, paced moves (measured by `iphonectl setup`)
     scale_x: float = 1.4
     scale_y: float = 1.34
     # Overshoot of long moves (>= 60 pt), learned automatically
     gain_x: float = 1.0
     gain_y: float = 1.0
+    # Pointer diameter in points, learned from clean rings
+    pointer_d: float = 60.0
+    # --- machine
     # Firmware pacing: counts per report, ms between reports, click length.
     # Changing step/delay changes iOS acceleration -> scale and gain change too.
     step: int = 10
@@ -44,8 +58,7 @@ class Config:
     # Closed loop
     tol: float = 8.0  # accepted final error in points
     max_iter: int = 6  # corrections before giving up
-    wiggle: int = 120  # counts for the fallback wiggle (must exceed the pointer size)
-    pointer_d: float = 60.0  # pointer diameter in points, learned from wiggles
+    wiggle: int = 120  # counts for the fallback wiggle (at least; grows with the pointer)
     single_frame: bool = True  # try the single-frame measurement before wiggling
     # Frame wait (seconds): latency floor, quiet time without new frames, cap
     latency_floor: float = 0.15
@@ -62,8 +75,8 @@ class Config:
     def validate(self) -> None:
         checks: list[tuple[bool, str]] = [
             (self.baud > 0, "baud must be > 0"),
-            (100 <= self.screen_w <= 2000, "screen_w must be 100..2000"),
-            (100 <= self.screen_h <= 3000, "screen_h must be 100..3000"),
+            (self.screen_w == 0 or 100 <= self.screen_w <= 2000, "screen_w must be 100..2000"),
+            (self.screen_h == 0 or 100 <= self.screen_h <= 3000, "screen_h must be 100..3000"),
             (0.1 <= self.scale_x <= 10, "scale_x must be 0.1..10"),
             (0.1 <= self.scale_y <= 10, "scale_y must be 0.1..10"),
             (0.5 <= self.gain_x <= 2, "gain_x must be 0.5..2"),
@@ -104,7 +117,7 @@ class Config:
         if key not in self.field_names():
             raise ConfigError(f"unknown key {key!r}. Valid: {', '.join(self.field_names())}")
         current = getattr(self, key)
-        value = _coerce(raw, type(current), key)
+        value = coerce(raw, type(current), key)
         old = current
         setattr(self, key, value)
         try:
@@ -114,7 +127,7 @@ class Config:
             raise
 
 
-def _coerce(raw: str | int | float | bool, typ: type, key: str) -> Any:
+def coerce(raw: str | int | float | bool, typ: type, key: str) -> Any:
     if typ is bool:
         if isinstance(raw, bool):
             return raw
@@ -136,38 +149,60 @@ def _coerce(raw: str | int | float | bool, typ: type, key: str) -> Any:
     return str(raw)
 
 
-def load(path: Path | None = None, *, warn: bool = True) -> Config:
-    """Load the config; missing file or keys -> defaults; bad values -> ConfigError."""
-    path = path or paths.config_path()
-    cfg = Config()
-    if not path.exists():
-        return cfg
+def read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text())
     except json.JSONDecodeError as e:
         raise ConfigError(f"{path} is not valid JSON: {e}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{path} must contain a JSON object")
+    return data
+
+
+def read(path: Path | None = None, *, warn: bool = True) -> tuple[Config, dict[str, Any]]:
+    """The config file's values, and the per-phone keys it still holds (legacy).
+
+    Missing file or keys -> defaults; bad values -> ConfigError.
+    """
+    path = path or paths.config_path()
+    cfg = Config()
+    if not path.exists():
+        return cfg, {}
+    data = read_json(path)
     valid = set(Config.field_names())
+    legacy: dict[str, Any] = {}
     for key, value in data.items():
         if key in valid:
-            setattr(cfg, key, _coerce(value, type(getattr(cfg, key)), key))
+            setattr(cfg, key, coerce(value, type(getattr(cfg, key)), key))
+            if key in PHONE_KEYS:
+                legacy[key] = getattr(cfg, key)
         elif key not in LEGACY_KEYS and warn:
             print(f"warning: {path}: unknown key {key!r} ignored", file=sys.stderr)
     cfg.validate()
-    return cfg
+    return cfg, legacy
 
 
-def save(cfg: Config, path: Path | None = None) -> None:
+def load(path: Path | None = None, *, warn: bool = True) -> Config:
+    """The config file's values (machine keys, plus per-phone keys it still holds)."""
+    return read(path, warn=warn)[0]
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
     """Write atomically (temp file + rename), so a crash never leaves half a file."""
-    path = path or paths.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(cfg.to_dict(), f, indent=2)
+            json.dump(data, f, indent=2)
             f.write("\n")
         Path(tmp).replace(path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def save(cfg: Config, path: Path | None = None, keep: tuple[str, ...] = ()) -> None:
+    """Write the machine keys (and the per-phone keys in `keep`, for a config that
+    has not been migrated yet) atomically."""
+    data = {k: v for k, v in cfg.to_dict().items() if k not in PHONE_KEYS or k in keep}
+    write_json(path or paths.config_path(), data)

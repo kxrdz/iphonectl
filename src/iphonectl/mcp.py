@@ -21,16 +21,31 @@ from .client import Client, DaemonError
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
-INSTRUCTIONS = """\
-Controls a real iPhone 15 Pro (portrait). Coordinates are iPhone points: origin top
-left, 393 x 852. Loop: call `screenshot` (its pixels are tap coordinates), find the
+RULES = """\
+Loop: call `screenshot` (its pixels are tap coordinates), find the
 target, act with one tool, wait for animations, then take a screenshot again to
 check. Typing is US layout, ASCII only. Never buy, send, delete or confirm anything
 the user did not ask for. Stop and ask at passcode or password prompts."""
 
+
+def instructions(device: dict[str, Any] | None) -> str:
+    """Server instructions for the active phone (built at `initialize`)."""
+    if device is None:
+        return (
+            "Controls a real iPhone (portrait). Coordinates are iPhone points, origin top "
+            "left; the screenshot tool states the screen size. " + RULES
+        )
+    w, h = device["screen"]
+    name = device.get("model_name") or "iPhone"
+    return (
+        f"Controls a real {name} (portrait). Coordinates are iPhone points: origin top "
+        f"left, {w} x {h}. " + RULES
+    )
+
+
 _XY = {
-    "x": {"type": "number", "description": "x in points (0..392)"},
-    "y": {"type": "number", "description": "y in points (0..851)"},
+    "x": {"type": "number", "description": "x in points from the left edge (0 .. width-1)"},
+    "y": {"type": "number", "description": "y in points from the top edge (0 .. height-1)"},
 }
 
 
@@ -45,7 +60,8 @@ def _tool(name: str, desc: str, props: dict[str, Any], required: list[str]) -> d
 TOOLS = [
     _tool(
         "screenshot",
-        "Current iPhone screen as a 393x852 PNG; pixel coordinates are tap coordinates.",
+        "Current iPhone screen as a PNG at the active phone's size in points (stated in "
+        "the result); pixel coordinates are tap coordinates.",
         {"grid": {"type": "integer", "description": "draw a labelled grid every N points (0=off)"}},
         [],
     ),
@@ -90,11 +106,27 @@ class McpServer:
     def __init__(
         self,
         client_factory: Callable[[], Client] = Client,
-        screenshot: Callable[[int], bytes] | None = None,
+        screenshot: Callable[[int, int, int], bytes] | None = None,
+        device: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._client: Client | None = None
         self._screenshot = screenshot or _png_screenshot
+        self._device = device or self._active_device
+
+    def _active_device(self) -> dict[str, Any] | None:
+        """The active phone from the daemon, else from the profile files."""
+        try:
+            dev = self.client.status().get("device")
+            return dict(dev) if dev else None
+        except DaemonError:
+            self._client = None
+        from . import devices
+
+        try:
+            return devices.resolve(devices.Store(), warn=False).device_info()
+        except (ValueError, OSError):
+            return None
 
     @property
     def client(self) -> Client:
@@ -106,9 +138,19 @@ class McpServer:
     def call_tool(self, name: str, a: dict[str, Any]) -> list[dict[str, Any]]:
         c = self.client
         if name == "screenshot":
-            png = self._screenshot(int(a.get("grid") or 0))
+            from .devices import NO_PROFILE
+
+            device = self._device()
+            if device is None:
+                raise ValueError(NO_PROFILE)
+            w, h = device["screen"]
+            png = self._screenshot(w, h, int(a.get("grid") or 0))
             return [
-                {"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"}
+                {"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
+                {
+                    "type": "text",
+                    "text": f"{w}x{h} points (image pixel = tap coordinate, origin top left)",
+                },
             ]
         if name == "tap":
             r: Any = c.tap(a["x"], a["y"])
@@ -146,7 +188,7 @@ class McpServer:
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "iphonectl", "version": __version__},
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions(self._device()),
             }
         elif method == "ping":
             result = {}
@@ -190,12 +232,10 @@ def _error(mid: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def _png_screenshot(grid: int) -> bytes:
-    from . import config as config_mod
+def _png_screenshot(screen_w: int, screen_h: int, grid: int) -> bytes:
     from .screen import screenshot
 
-    cfg = config_mod.load(warn=False)
-    img = screenshot(cfg.screen_w, cfg.screen_h, points=True, grid=grid)
+    img = screenshot(screen_w, screen_h, points=True, grid=grid)
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=False)
     return buf.getvalue()

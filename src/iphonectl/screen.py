@@ -13,13 +13,13 @@ if TYPE_CHECKING:
 
 
 def screenshot(
-    screen_w: int = 393,
-    screen_h: int = 852,
+    screen_w: int,
+    screen_h: int,
     points: bool = False,
     grid: int = 0,
     frame: Path | None = None,
 ) -> Image:
-    """The iPhone screen without black bars.
+    """The iPhone screen without black bars, for a phone of screen_w x screen_h points.
 
     points=True: scaled to screen_w x screen_h, so an image pixel is a tap coordinate.
     grid=N: a labelled coordinate grid every N points.

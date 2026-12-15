@@ -9,34 +9,42 @@ from typing import Any
 
 import numpy as np
 
+from iphonectl.config import Config
 from iphonectl.frames import FrameSource
 
-W, H = 393, 852
+W, H = 393, 852  # default simulated phone (iPhone 15 Pro)
 RED = (255, 59, 48)
 
 
-def ui_background(seed: int = 1, badge: tuple[int, int] | None = (300, 120)) -> np.ndarray:
+def ui_background(
+    seed: int = 1,
+    badge: tuple[int, int] | None = (300, 120),
+    size: tuple[int, int] = (W, H),
+) -> np.ndarray:
     """Something like a home screen: coloured icon squares on a gradient."""
+    w, h = size
     rnd = np.random.default_rng(seed)
-    img = np.zeros((H, W, 3), dtype=np.int16)
-    img[..., 2] = np.linspace(40, 120, H, dtype=np.int16)[:, None]
+    img = np.zeros((h, w, 3), dtype=np.int16)
+    img[..., 2] = np.linspace(40, 120, h, dtype=np.int16)[:, None]
     img[..., 1] = 30
     for row in range(6):
         for col in range(4):
             x, y = 27 + col * 90, 70 + row * 110
             img[y : y + 60, x : x + 60] = rnd.integers(30, 200, 3)
     if badge:  # static red notification badge (filled circle, r=11)
-        yy, xx = np.ogrid[:H, :W]
+        yy, xx = np.ogrid[:h, :w]
         img[(xx - badge[0]) ** 2 + (yy - badge[1]) ** 2 <= 11**2] = RED
     return img
 
 
-def draw_ring(img: np.ndarray, x: float, y: float, d: float = 60.0, stroke: float = 4.0) -> None:
+def draw_ring(img: np.ndarray, x: float, y: float, d: float = 60.0) -> None:
+    """The iOS pointer: a ring and a centre dot that scale with the pointer size."""
     yy, xx = np.ogrid[: img.shape[0], : img.shape[1]]
     dist = np.sqrt((xx - x) ** 2 + (yy - y) ** 2)
     r = d / 2
+    stroke = d / 15  # 4 pt at 60
     img[(dist <= r) & (dist >= r - stroke)] = RED
-    img[dist <= 5] = RED  # centre dot
+    img[dist <= d / 12] = RED  # centre dot, 5 pt radius at 60
 
 
 class SimPhone:
@@ -46,6 +54,8 @@ class SimPhone:
         self,
         frames: FrameSource,
         start: tuple[float, float] = (100.0, 300.0),
+        size: tuple[int, int] = (W, H),
+        pointer_d: float = 60.0,
         scale: tuple[float, float] = (1.4, 1.34),
         gain: tuple[float, float] = (1.2, 1.1),
         noise: float = 2.0,
@@ -58,9 +68,11 @@ class SimPhone:
     ) -> None:
         self.frames = frames
         self.x, self.y = start
+        self.w, self.h = size
+        self.pointer_d = pointer_d
         self.scale, self.gain, self.noise, self.latency = scale, gain, noise, latency
         self.rnd = random.Random(seed)
-        self.bg = ui_background() if background is None else background
+        self.bg = ui_background(size=size) if background is None else background
         self.visible = visible
         self.moves: list[tuple[int, int]] = []
         self._render_lock = threading.Lock()
@@ -97,7 +109,7 @@ class SimPhone:
             near = abs(self.x - hx) < 45 and abs(self.y - hy) < 45
             img[hy - 6 : hy + 6, hx - 6 : hx + 6] = (255, 110, 100) if near else (190, 40, 40)
         if self.visible:
-            draw_ring(img, self.x, self.y)
+            draw_ring(img, self.x, self.y, self.pointer_d)
         return img
 
     def publish(self) -> None:
@@ -111,8 +123,8 @@ class SimPhone:
             px *= self.gain[0]
         if abs(py) >= 60:
             py *= self.gain[1]
-        self.x = min(max(self.x + px + self.rnd.uniform(-1, 1) * self.noise, 0), W - 1)
-        self.y = min(max(self.y + py + self.rnd.uniform(-1, 1) * self.noise, 0), H - 1)
+        self.x = min(max(self.x + px + self.rnd.uniform(-1, 1) * self.noise, 0), self.w - 1)
+        self.y = min(max(self.y + py + self.rnd.uniform(-1, 1) * self.noise, 0), self.h - 1)
         # the frame shows up a little later, like over AirPlay
         threading.Timer(self.latency, self.publish).start()
 
@@ -180,6 +192,14 @@ class FakeFirmware:
         if cmd == "KEY" and "FOO" in rest.upper():
             return "ERR unknown key: FOO"
         return "OK"
+
+
+def phone_config(size: tuple[int, int] = (W, H), fast: bool = True, **values: Any) -> Config:
+    """Config for a simulated phone of `size` points (what its profile would hold)."""
+    cfg = Config(screen_w=size[0], screen_h=size[1], **values)
+    if fast:
+        fast_timing(cfg)
+    return cfg
 
 
 def fast_timing(cfg: Any) -> None:

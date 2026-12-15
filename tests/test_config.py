@@ -10,7 +10,7 @@ from iphonectl import config as cm
 
 def test_defaults_when_missing(tmp_path: Path) -> None:
     cfg = cm.load(tmp_path / "none.json")
-    assert cfg.screen_w == 393
+    assert cfg.screen_w == 0  # no phone known: the size comes from a device profile
     assert cfg.tol == 8.0
 
 
@@ -55,10 +55,27 @@ def test_set_validates_and_keeps_old_value() -> None:
 def test_save_roundtrip_atomic(tmp_path: Path) -> None:
     p = tmp_path / "sub" / "c.json"
     cfg = cm.Config()
-    cfg.gain_x = 1.3
+    cfg.quiet = 0.08
     cm.save(cfg, p)
-    assert cm.load(p).gain_x == 1.3
+    assert cm.load(p).quiet == 0.08
     assert [f.name for f in p.parent.iterdir()] == ["c.json"]  # no temp files left
+
+
+def test_save_writes_machine_keys_only(tmp_path: Path) -> None:
+    p = tmp_path / "c.json"
+    cfg = cm.Config(gain_x=1.3, screen_w=393, screen_h=852)
+    cm.save(cfg, p)
+    assert not set(cm.PHONE_KEYS) & set(json.loads(p.read_text()))
+    cm.save(cfg, p, keep=("gain_x",))  # a config that has not been migrated yet
+    assert json.loads(p.read_text())["gain_x"] == 1.3
+
+
+def test_read_reports_legacy_phone_keys(tmp_path: Path) -> None:
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"tol": 6, "gain_x": 1.2, "pointer_d": 74.4}))
+    cfg, legacy = cm.read(p)
+    assert cfg.tol == 6.0
+    assert legacy == {"gain_x": 1.2, "pointer_d": 74.4}
 
 
 def test_find_serial_port_falls_back_when_missing() -> None:

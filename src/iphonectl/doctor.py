@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import config as config_mod
-from . import paths
+from . import devices, paths
 from .client import Client, DaemonError
 
 
@@ -65,13 +65,52 @@ def _proc_cmdlines(name: str) -> list[str]:
     return out
 
 
+def phone_checks(res: devices.Resolved) -> list[Check]:
+    """The active phone's profile: known, calibrated, the one that mirrors."""
+    p = res.profile
+    if p is None:
+        if res.source == "legacy":
+            return [
+                Check(
+                    "phone",
+                    None,
+                    "no profile yet; using the per-phone values in config.json",
+                    "start mirroring: the daemon moves them into the phone's profile",
+                )
+            ]
+        return [Check("phone", False, "no phone profile", res.problem or devices.NO_PROFILE)]
+    checks = []
+    if p.calibrated:
+        checks.append(Check("phone", True, f"{p.label}, calibrated {p.calibrated}"))
+    else:
+        checks.append(
+            Check(
+                "phone",
+                None,
+                f"{p.label} has never been calibrated",
+                "run `iphonectl setup` while the phone mirrors (moves only, no taps)",
+            )
+        )
+    if res.mirroring_other and res.client is not None:
+        checks.append(
+            Check(
+                "mirroring",
+                None,
+                f"{res.client.name} is mirroring, but the active profile is {p.name}",
+                "mirror from the active phone, or `iphonectl device use` the mirroring one",
+            )
+        )
+    return checks
+
+
 def run_checks() -> list[Check]:
     checks: list[Check] = []
 
-    # Config
+    # Config and the active phone
     try:
         cfg = config_mod.load(warn=False)
         checks.append(Check("config", True, str(paths.config_path())))
+        checks.extend(phone_checks(devices.resolve(devices.Store(), warn=False)))
     except config_mod.ConfigError as e:
         checks.append(Check("config", False, str(e), "fix or delete the file"))
         cfg = config_mod.Config()

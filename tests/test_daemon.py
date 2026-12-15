@@ -1,26 +1,46 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from iphonectl import config as cm
 from iphonectl import daemon
 from iphonectl.client import Client, DaemonError, DaemonNotRunningError
-from iphonectl.config import Config
+from iphonectl.devices import Profile, Store
 from iphonectl.frames import FrameSource
-from sim import FakeFirmware, SimPhone, fast_timing
+from sim import FakeFirmware, SimPhone, phone_config
 
 
 class Rig:
-    def __init__(self, tmp: Path, connected: bool = True) -> None:
-        self.cfg = Config()
-        fast_timing(self.cfg)
+    """Daemon on a simulated phone. With `store`, it follows device profiles like
+    the real daemon (put fast frame waits into its config.json, see profile_store);
+    without, it uses a fixed config for the simulated phone."""
+
+    def __init__(
+        self,
+        tmp: Path,
+        connected: bool = True,
+        store: Store | None = None,
+        mirror: bool = True,
+        **phone_kw: Any,
+    ) -> None:
+        self.cfg = phone_config()
         self.frames = FrameSource()
-        self.phone = SimPhone(self.frames)
+        self.phone = SimPhone(self.frames, **phone_kw)
         self.fw = FakeFirmware(self.phone, connected=connected)
-        self.service = daemon.build(self.cfg, self.frames, opener=lambda cfg: self.fw)
+        self.follower: daemon.ConfigFollower | None = None
+        if store is not None:
+            self.follower = daemon.ConfigFollower(self.cfg, store)
+            self.follower.refresh()
+        frames = self.frames if mirror else FrameSource()  # mirror=False: no frames arrive
+        self.service = daemon.build(
+            self.cfg, frames, opener=lambda cfg: self.fw, follower=self.follower
+        )
         self.sock = tmp / "d.sock"
         ready = threading.Event()
         self.thread = threading.Thread(
@@ -158,3 +178,86 @@ def test_client_without_daemon(tmp_path: Path) -> None:
 
 def test_socket_is_private(rig: Rig) -> None:
     assert rig.sock.stat().st_mode & 0o077 == 0
+
+
+# ------------------------------------------------------------ device profiles
+
+A_ID, B_ID = "02:00:00:AA:BB:CC", "11:22:33:44:55:66"
+
+
+def profile_store(tmp: Path) -> Store:
+    store = Store(tmp / "devices", tmp / "config.json", tmp / "client.txt")
+    cm.save(phone_config(), store.config_path)  # machine values: fast frame waits
+    return store
+
+
+def connect(store: Store, name: str, model: str, device_id: str) -> None:
+    line = f"connection request from {name} ({model}) with deviceID = {device_id}"
+    store.client_path.write_text(f"{time.time()}\n{line}\n")
+
+
+def test_switch_to_another_phone_forgets_the_pointer(tmp_path: Path) -> None:
+    store = profile_store(tmp_path)
+    store.save(Profile(A_ID, "A", "iPhone16,1", 393, 852))
+    store.set_active(A_ID)
+    rig = Rig(tmp_path, store=store)
+    with rig.client() as c:
+        c.point(196, 426)
+        st = c.status()
+        assert st["pointer"] is not None
+        assert st["device"]["name"] == "A"
+        assert st["device"]["screen"] == [393, 852]
+        time.sleep(0.01)
+        connect(store, "B", "iPhone17,1", B_ID)  # a new phone starts mirroring
+        st = c.status()
+    assert st["pointer"] is None  # searched again before the first move on B
+    assert st["device"]["name"] == "B"
+    assert st["device"]["screen"] == [402, 874]  # new profile from the model table
+    assert st["mirroring"]["device_id"] == B_ID
+    assert rig.cfg.screen_w == 402
+    assert store.load(B_ID) is not None
+    assert store.active_id() == B_ID
+    rig.service.dev.link.close()
+
+
+def test_daemon_without_mirror_uses_last_active(tmp_path: Path) -> None:
+    store = profile_store(tmp_path)
+    store.save(Profile(A_ID, "A", "iPhone16,1", 393, 852, scale_x=1.4))
+    store.set_active(A_ID)
+    rig = Rig(tmp_path, store=store)
+    with rig.client() as c:
+        assert c.tap(196, 426)["error"] <= 8
+    rig.service.dev.link.close()
+
+
+def test_no_profile_and_nothing_to_migrate(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, store=profile_store(tmp_path))
+    with rig.client() as c:
+        with pytest.raises(DaemonError) as e:
+            c.tap(10, 10)
+        assert e.value.kind == "setup"
+        assert "Screen Mirroring" in str(e.value)
+        assert "iphonectl setup" in str(e.value)
+        assert c.ping()  # requests that need no phone still work
+        assert c.status()["device"] is None
+    assert not any(x.startswith("MOVE") for x in rig.fw.log)
+    rig.service.dev.link.close()
+
+
+def test_learning_writes_only_the_active_profile(tmp_path: Path) -> None:
+    store = profile_store(tmp_path)
+    store.save(Profile(A_ID, "A", "iPhone16,1", 393, 852))
+    store.save(Profile(B_ID, "B", "iPhone17,1", 402, 874))
+    store.set_active(A_ID)
+    rig = Rig(tmp_path, store=store, gain=(1.3, 1.0), noise=0.5)
+    machine = store.config_path.read_text()
+    b = store.profile_path(B_ID).read_text()
+    with rig.client() as c:
+        for x in (330, 60, 330, 60, 330):
+            c.point(x, 300)
+    learned = store.load(A_ID)
+    assert learned is not None
+    assert learned.gain_x > 1.1
+    assert store.config_path.read_text() == machine
+    assert store.profile_path(B_ID).read_text() == b
+    rig.service.dev.link.close()

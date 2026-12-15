@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import socket
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -65,24 +66,41 @@ class Client:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def call(self, op: str, **args: Any) -> Any:
-        """Send one request; return its result or raise DaemonError."""
+    def call(self, op: str, *, progress: Callable[[str], None] | None = None, **args: Any) -> Any:
+        """Send one request; return its result or raise DaemonError.
+
+        Long requests (calibrate) send progress lines first; they go to `progress`.
+        """
         if self._file is None:
             self._connect()
         payload = json.dumps({"op": op, **args}) + "\n"
         try:
             self._file.write(payload.encode())
             self._file.flush()
-            line = self._file.readline()
+            while True:
+                line = self._file.readline()
+                if not line:
+                    break
+                answer = json.loads(line)
+                if "progress" not in answer:
+                    break
+                if progress is not None:
+                    progress(str(answer["progress"]))
         except OSError as e:
             self.close()
             raise DaemonError(f"lost the connection to the daemon: {e}", "connection") from e
         if not line:
             self.close()
             raise DaemonError("the daemon closed the connection", "connection")
-        answer = json.loads(line)
         if not answer.get("ok"):
-            raise DaemonError(answer.get("error", "unknown error"), answer.get("kind", "error"))
+            error, kind = str(answer.get("error", "unknown error")), answer.get("kind", "error")
+            if kind == "usage" and error.startswith("unknown op"):
+                error = (
+                    f"the daemon does not know {op!r}: it runs an older version. Restart it "
+                    "(`systemctl --user restart iphone-hid`, or stop `iphonectl daemon` and "
+                    "start it again)"
+                )
+            raise DaemonError(error, kind)
         return answer.get("result")
 
     # ---- convenience -------------------------------------------------------
@@ -139,3 +157,11 @@ class Client:
 
     def reload(self) -> dict[str, Any]:
         return dict(self.call("reload"))
+
+    def calibrate(
+        self,
+        force: bool = False,
+        progress: Callable[[str], None] | None = None,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        return dict(self.call("calibrate", progress=progress, force=force, seed=seed))

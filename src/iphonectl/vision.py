@@ -1,4 +1,7 @@
-"""Finding the iOS pointer (red ring, about 60 pt) in mirrored frames.
+"""Finding the iOS pointer (red ring with a centre dot) in mirrored frames.
+
+Shape limits are fractions of the pointer size `pointer_d` (learned per phone;
+60 pt is the iOS default), so other pointer-size settings work too.
 
 All images here are numpy arrays at point resolution: shape (H, W, 3), int16,
 so differences do not overflow. Pointer colour setting on the iPhone: Red.
@@ -25,6 +28,15 @@ Mask = npt.NDArray[np.bool_]
 Point = tuple[float, float]
 
 CHANGE_THR = 30  # per-channel difference that counts as "changed"
+
+# Pointer shape as fractions of its diameter d (the values at d = 60 pt in brackets)
+DOT_MIN, DOT_MAX = 0.10, 16 / 60  # centre dot width (6..16 pt)
+DOT_ROUND = 0.05  # dot: |width - height| (3 pt); dot vs. box centre in clean_ring
+RING_MIN_R = 0.25  # smallest ring radius around a dot (15 pt)
+DOT_CUTOFF = 0.23  # radii below this are the dot, not the ring (14 pt)
+RING_BAND = 0.10  # ring band width, at least 6 pt
+SIZE_TOL = 4 / 60  # ring box side vs. ring measured around the dot (4 pt)
+PAIR_DY = 0.20  # vertical drift allowed in a horizontal wiggle (12 pt)
 
 
 @dataclass(frozen=True)
@@ -114,7 +126,7 @@ def pointer_pair_red(
     o, n = merge_near_largest(old, radius), merge_near_largest(new, radius)
     if o.area < min_area or n.area < min_area:
         return None
-    if (n.x - o.x) * direction < 5 or abs(n.y - o.y) > 12:
+    if (n.x - o.x) * direction < 5 or abs(n.y - o.y) > PAIR_DY * pointer_d:
         return None
     return o, n
 
@@ -236,7 +248,7 @@ def centre(b: Blob, pointer_d: float, img_w: int, img_h: int) -> Point:
     return x, y
 
 
-def find_dot(mask: Mask, ox: int = 0, oy: int = 0) -> Dot | None:
+def find_dot(mask: Mask, ox: int = 0, oy: int = 0, pointer_d: float = 60.0) -> Dot | None:
     """The pointer's red centre dot in `mask` (top-left corner at ox, oy), or None.
 
     The dot is small, filled and round, and the ring lies around it at one fixed
@@ -247,41 +259,55 @@ def find_dot(mask: Mask, ox: int = 0, oy: int = 0) -> Dot | None:
     ys, xs = np.nonzero(mask)
     best: Dot | None = None
     best_score = 0
+    lo, hi = DOT_MIN * pointer_d, DOT_MAX * pointer_d
+    nb = max(2, round(RING_BAND * pointer_d / 3))  # bins per band (3 pt bins)
     for b in blobs(mask, 2):
-        if not (6 <= b.w <= 16 and 6 <= b.h <= 16 and abs(b.w - b.h) <= 3):
+        if not (lo <= b.w <= hi and lo <= b.h <= hi):
             continue
-        if b.area < 0.6 * b.w * b.h:
+        if abs(b.w - b.h) > max(2.0, DOT_ROUND * pointer_d) or b.area < 0.6 * b.w * b.h:
             continue
         d = np.hypot(xs - b.x, ys - b.y)
         d = d[d > max(b.w, b.h)]  # pixels outside the dot
         if d.size == 0:
             continue
         hist = np.bincount((d / 3).astype(int))  # 3 pt rings
-        band = hist[:-1] + hist[1:] if hist.size > 1 else hist  # 6 pt wide
+        if hist.size < nb:
+            continue
+        band = np.convolve(hist, np.ones(nb, dtype=int), mode="valid")  # nb bins wide
         i = int(band.argmax())
-        radius, score = (i + 1) * 3, int(band[i])
+        radius, score = 3 * i + 1.5 * nb, int(band[i])
         # a ring: at least a 2 px thick half circle at one radius around the dot
-        if radius >= 15 and score >= 2 * math.pi * radius and score > best_score:
-            on_ring = d[(d >= 3 * i - 3) & (d < 3 * i + 9)]  # the band, 3 pt margin
+        if (
+            radius >= RING_MIN_R * pointer_d
+            and score >= 2 * math.pi * radius
+            and score > best_score
+        ):
+            on_ring = d[(d >= 3 * i - 3) & (d < 3 * (i + nb) + 3)]  # the band, 3 pt margin
             outer = float(np.percentile(on_ring, 97)) + 0.5  # pixel centre -> edge
             best, best_score = Dot(b.x + ox, b.y + oy, 2 * outer), score
     return best
 
 
-def _ring_score(xs: np.ndarray, ys: np.ndarray, cx: np.ndarray, cy: np.ndarray) -> np.ndarray:
-    """For each candidate centre: (pixels in the best 6 pt wide ring, its radius)."""
+def _ring_score(
+    xs: np.ndarray, ys: np.ndarray, cx: np.ndarray, cy: np.ndarray, pointer_d: float
+) -> np.ndarray:
+    """For each candidate centre: (pixels in the best ring band, its radius)."""
     d = np.hypot(xs[None, :] - cx[:, None], ys[None, :] - cy[:, None])
-    bins = np.clip((d / 2).astype(int), 0, 33)  # 2 pt rings up to 66 pt
+    n = math.ceil(1.1 * pointer_d / 2) + 1  # 2 pt rings up to 1.1 d (66 pt at 60)
+    nb = max(3, round(RING_BAND * pointer_d / 2))  # bins per band (6 pt at 60)
+    bins = np.clip((d / 2).astype(int), 0, n - 1)
     rows = np.repeat(np.arange(len(cx)), len(xs))
-    hist = np.bincount(rows * 34 + bins.ravel(), minlength=len(cx) * 34).reshape(-1, 34)
-    hist[:, :7] = 0  # radius < 14 pt: the dot, not the ring
-    hist[:, 33] = 0  # beyond the largest ring
-    band = hist[:, :-2] + hist[:, 1:-1] + hist[:, 2:]
+    hist = np.bincount(rows * n + bins.ravel(), minlength=len(cx) * n).reshape(-1, n)
+    hist[:, : round(DOT_CUTOFF * pointer_d / 2)] = 0  # the dot, not the ring
+    hist[:, n - 1] = 0  # beyond the largest ring
+    band = hist[:, : n - nb + 1].copy()
+    for k in range(1, nb):
+        band += hist[:, k : n - nb + 1 + k]
     best = band.argmax(axis=1)
-    return np.stack([band[np.arange(len(cx)), best], (best + 1.5) * 2], axis=1)
+    return np.stack([band[np.arange(len(cx)), best], (best + nb / 2) * 2], axis=1)
 
 
-def fit_ring(mask: Mask, ox: int = 0, oy: int = 0) -> Point | None:
+def fit_ring(mask: Mask, ox: int = 0, oy: int = 0, pointer_d: float = 60.0) -> Point | None:
     """Centre of the circle that most red pixels in `mask` lie on, or None.
 
     Fallback when the centre dot is not usable (merged with other red pixels);
@@ -294,7 +320,7 @@ def fit_ring(mask: Mask, ox: int = 0, oy: int = 0) -> Point | None:
     h, w = mask.shape
 
     def best_of(cx: np.ndarray, cy: np.ndarray) -> tuple[float, float, float, float]:
-        sc = _ring_score(xs, ys, cx, cy)
+        sc = _ring_score(xs, ys, cx, cy, pointer_d)
         i = int(sc[:, 0].argmax())
         return float(sc[i, 0]), float(sc[i, 1]), float(cx[i]), float(cy[i])
 
@@ -318,16 +344,18 @@ def ring_centre(
     mask = red_mask(win)
     if before is not None:
         mask &= changed_mask(win, before[ring.y0 : ring.y1, ring.x0 : ring.x1])
-    dot = find_dot(mask, ring.x0, ring.y0)
+    dot = find_dot(mask, ring.x0, ring.y0, pointer_d)
     if dot is not None:
         return (dot.x, dot.y), dot
-    fit = fit_ring(mask, ring.x0, ring.y0)
+    fit = fit_ring(mask, ring.x0, ring.y0, pointer_d)
     if fit is not None:
         return fit, None
     return centre(ring, pointer_d, w, h), None
 
 
-def clean_ring(ring: Blob, dot: Dot | None, img_w: int, img_h: int) -> bool:
+def clean_ring(
+    ring: Blob, dot: Dot | None, img_w: int, img_h: int, pointer_d: float = 60.0
+) -> bool:
     """True if the ring's box is only the pointer: inside the screen, square,
     centred on the dot and as large as the ring measured around the dot. Only
     such rings may teach the pointer size (red content that changed next to the
@@ -340,8 +368,8 @@ def clean_ring(ring: Blob, dot: Dot | None, img_w: int, img_h: int) -> bool:
     bx, by = (ring.x0 + ring.x1 - 1) / 2, (ring.y0 + ring.y1 - 1) / 2
     return (
         abs(ring.w - ring.h) <= 0.1 * side
-        and math.hypot(dot.x - bx, dot.y - by) <= 3
-        and abs(side - dot.ring_d) <= 4
+        and math.hypot(dot.x - bx, dot.y - by) <= DOT_ROUND * pointer_d
+        and abs(side - dot.ring_d) <= SIZE_TOL * pointer_d
     )
 
 
@@ -387,7 +415,7 @@ def find_ring(
         if not at_edge and abs(g.w - g.h) > 0.35 * pointer_d:
             continue
         cx, cy = centre(g, pointer_d, w, h)
-        dot = find_dot(mask[c.y0 : c.y1, c.x0 : c.x1], g.x0, g.y0)
+        dot = find_dot(mask[c.y0 : c.y1, c.x0 : c.x1], g.x0, g.y0, pointer_d)
         if dot is not None:
             cx, cy = dot.x, dot.y
         if math.hypot(cx - ex, cy - ey) > search:
@@ -396,3 +424,25 @@ def find_ring(
     if len(candidates) != 1:
         return None
     return candidates[0]
+
+
+def measure_ring(after: Image, before: Image, at: Point, pointer_d: float) -> float | None:
+    """Outer diameter of the pointer ring centred at `at`, or None unless the ring
+    is clean (only the pointer, fully on screen, measured around its dot)."""
+    h, w = after.shape[:2]
+    r = int(1.2 * pointer_d) + 2
+    x0, x1 = max(0, int(at[0]) - r), min(w, int(at[0]) + r + 1)
+    y0, y1 = max(0, int(at[1]) - r), min(h, int(at[1]) + r + 1)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    win = after[y0:y1, x0:x1]
+    mask = red_mask(win) & changed_mask(win, before[y0:y1, x0:x1])
+    if not mask.any():
+        return None
+    groups = [merge(g) for g in _cluster(blobs(mask, 2), gap=0.2 * pointer_d)]
+    g = min(groups, key=lambda b: math.hypot(b.x + x0 - at[0], b.y + y0 - at[1]))
+    dot = find_dot(mask[g.y0 : g.y1, g.x0 : g.x1], g.x0 + x0, g.y0 + y0, pointer_d)
+    if dot is None or math.hypot(dot.x - at[0], dot.y - at[1]) > 0.1 * pointer_d + 2:
+        return None
+    ring = Blob(g.x + x0, g.y + y0, g.area, g.x0 + x0, g.y0 + y0, g.x1 + x0, g.y1 + y0)
+    return dot.ring_d if clean_ring(ring, dot, w, h, pointer_d) else None

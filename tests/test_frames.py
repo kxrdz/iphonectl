@@ -88,6 +88,7 @@ def test_watcher_picks_up_frames(tmp_path: Path) -> None:
         f = w.latest()
         assert f is not None
         assert f.points(393, 852).shape == (852, 393, 3)
+        assert f.points(440, 956).shape == (956, 440, 3)
     finally:
         w.stop()
 
@@ -102,9 +103,9 @@ def test_screenshot_points_and_crop(tmp_path: Path) -> None:
     img.paste((255, 255, 255), (711, 0, 1209, 1080))  # the phone area
     p = tmp_path / "f.jpg"
     img.save(p, "JPEG", quality=95)
-    full = screenshot(frame=p)
+    full = screenshot(393, 852, frame=p)
     assert full.size == (498, 1080)
-    pts = screenshot(points=True, grid=50, frame=p)
+    pts = screenshot(393, 852, points=True, grid=50, frame=p)
     assert pts.size == (393, 852)
     r, g, b = pts.getpixel((210, 430))  # type: ignore[misc]
     assert min(r, g, b) > 200  # inside the phone: white, no black bars
@@ -234,3 +235,23 @@ def test_decode_and_diff_cost_of_one_frame() -> None:
         best = min(best, time.perf_counter() - t)
     print(f"\ndecode + diff of one 1920x1080 frame: {best * 1000:.1f} ms")
     assert best < 0.06
+
+
+def test_screenshot_of_another_phone(tmp_path: Path) -> None:
+    """A 440x956 phone (16 Pro Max): the crop and the points image follow its size."""
+    img = Image.new("RGB", (1920, 1080), (0, 0, 0))
+    w = round(1080 * 440 / 956)  # 497
+    x0 = (1920 - w) // 2
+    img.paste((255, 255, 255), (x0, 0, x0 + w, 1080))
+    p = tmp_path / "f.jpg"
+    img.save(p, "JPEG", quality=95)
+    assert screenshot(440, 956, frame=p).size == (w, 1080)
+    pts = screenshot(440, 956, points=True, frame=p)
+    assert pts.size == (440, 956)
+    for xy in ((2, 478), (437, 478), (220, 2), (220, 953)):
+        assert min(pts.getpixel(xy)) > 200  # type: ignore[arg-type]
+
+
+def test_change_px_needs_a_size() -> None:
+    with pytest.raises(ValueError, match="screen size"):
+        FrameSource().wait_settled(0.0, 0.0, 0.05, 0.1, change_px=10)

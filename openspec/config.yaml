@@ -2,7 +2,8 @@ schema: spec-driven
 skillsScope: project
 
 context: |
-  Controls the owner's real iPhone 15 Pro (portrait, 393x852 pt) from Linux:
+  Controls the owner's real iPhones (any model from the iPhone X on, portrait; screen
+  size and calibration per phone in device profiles) from Linux:
   AirPlay mirroring in (UxPlay), ESP32 BLE HID mouse+keyboard out, daemon in Python.
   Hard constraints: no Mac, no Apple ID, no WebDriverAgent, no Expo libraries.
   Mouse movement is relative and accelerated by iOS; positions must be measured

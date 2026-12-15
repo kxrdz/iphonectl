@@ -21,8 +21,7 @@ from typing import Any
 
 from PIL import ImageTk
 
-from . import config as config_mod
-from . import paths
+from . import devices, paths
 from .client import Client, DaemonError
 from .frames import VisionError
 from .screen import screenshot
@@ -42,14 +41,57 @@ KEYMAP = {
 HOLD_S = 0.5
 DRAG_PX = 8
 CTRL = 0x4
+SIZE_POLL_S = 3.0
+
+
+class ViewLayout:
+    """Window size for the active phone's screen (points) at a fixed height."""
+
+    def __init__(self, height: int) -> None:
+        self.height = height
+        self.W = self.H = 0  # phone screen in points; 0 = not known yet
+        self.scale = 1.0  # window pixels per point
+        self.cw, self.ch = round(height * 0.46), height
+
+    def update(self, w: int, h: int) -> bool:
+        """Take a new screen size. True if the layout changed."""
+        if (w, h) == (self.W, self.H) or w <= 0 or h <= 0:
+            return False
+        self.W, self.H = w, h
+        self.scale = self.height / h
+        self.cw, self.ch = round(w * self.scale), self.height
+        return True
+
+    def to_points(self, ex: float, ey: float) -> tuple[float, float]:
+        return round(ex / self.scale, 1), round(ey / self.scale, 1)
+
+
+def active_size() -> tuple[tuple[int, int] | None, str | None]:
+    """The active phone's size from the daemon (else the profile files), or a problem."""
+    try:
+        with Client(timeout=5) as c:
+            st = c.status()
+        dev = st.get("device")
+        if dev:
+            return (int(dev["screen"][0]), int(dev["screen"][1])), None
+        return None, str(st.get("device_problem") or devices.NO_PROFILE)
+    except DaemonError:
+        pass
+    try:
+        res = devices.resolve(devices.Store(), warn=False)
+    except (ValueError, OSError) as e:
+        return None, str(e)
+    if res.problem:
+        return None, res.problem
+    return (res.cfg.screen_w, res.cfg.screen_h), None
 
 
 class Viewer:
     def __init__(self, height: int = 900) -> None:
-        self.cfg = config_mod.load(warn=False)
-        self.W, self.H = self.cfg.screen_w, self.cfg.screen_h
-        self.scale = height / self.H  # window pixels per point
-        self.cw, self.ch = round(self.W * self.scale), height
+        self.layout = ViewLayout(height)
+        size, problem = active_size()
+        if size:
+            self.layout.update(*size)
 
         self.root = tk.Tk()
         self.root.title("iPhone")
@@ -69,8 +111,8 @@ class Viewer:
 
         self.canvas = tk.Canvas(
             self.root,
-            width=self.cw,
-            height=self.ch,
+            width=self.layout.cw,
+            height=self.layout.ch,
             bg="black",
             highlightthickness=0,
             cursor="crosshair",
@@ -94,6 +136,9 @@ class Viewer:
         self.text_after: str | None = None
         self.jobs: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.watch_size, daemon=True).start()
+        if problem:
+            self.set_status(problem)
         self.refresh()
 
     # ------------------------------------------------------------ display
@@ -103,15 +148,30 @@ class Viewer:
         except FileNotFoundError:
             m = 0.0
             self.set_status("no frames: start the mirror and turn on Screen Mirroring")
-        if m and m != self.last_mtime:
+        if m and m != self.last_mtime and self.layout.W:
             try:
-                img = screenshot(self.W, self.H).resize((self.cw, self.ch))
+                lay = self.layout
+                img = screenshot(lay.W, lay.H).resize((lay.cw, lay.ch))
                 self.photo = ImageTk.PhotoImage(img)
                 self.canvas.itemconfigure(self.img_item, image=self.photo)
                 self.last_mtime = m
             except (VisionError, OSError):
                 pass  # partly written frame: next round
         self.root.after(30, self.refresh)
+
+    def watch_size(self) -> None:
+        """Poll the active phone's size; relayout when another phone becomes active."""
+        while True:
+            time.sleep(SIZE_POLL_S)
+            size, _problem = active_size()
+            if size:
+                self.root.after(0, self.apply_size, *size)
+
+    def apply_size(self, w: int, h: int) -> None:
+        if self.layout.update(w, h):
+            self.canvas.configure(width=self.layout.cw, height=self.layout.ch)
+            self.last_mtime = 0.0  # redraw at the new size
+            self.set_status(f"screen {w}x{h} points")
 
     def set_status(self, text: str) -> None:
         self.status.configure(text=text)
@@ -122,7 +182,7 @@ class Viewer:
         self.root.after(1200, lambda: self.canvas.delete(item))
 
     def to_points(self, ex: float, ey: float) -> tuple[float, float]:
-        return round(ex / self.scale, 1), round(ey / self.scale, 1)
+        return self.layout.to_points(ex, ey)
 
     # ------------------------------------------------------------ mouse
     def on_press(self, e: tk.Event[Any]) -> None:
@@ -177,6 +237,9 @@ class Viewer:
 
     # ------------------------------------------------------------ actions
     def do(self, op: str, **args: Any) -> None:
+        if not self.layout.W and "x" in args:
+            self.set_status(devices.NO_PROFILE)
+            return
         self.jobs.put((op, args))
         n = self.jobs.qsize()
         self.set_status(f"{op} … ({n} queued)" if n > 1 else f"{op} …")
@@ -203,7 +266,7 @@ class Viewer:
         )
         path = folder / (time.strftime("%Y%m%d-%H%M%S") + "-iphone.png")
         try:
-            screenshot(self.W, self.H).save(path)
+            screenshot(self.layout.W, self.layout.H).save(path)
             self.set_status(f"saved: {path}")
         except (VisionError, OSError) as e:
             self.set_status(f"screenshot error: {e}")

@@ -49,3 +49,14 @@ def config_path() -> Path:
         return Path(env)
     # Same file as the prototype, so learned values carry over.
     return Path.home() / ".config" / "iphone-control" / "config.json"
+
+
+def devices_dir() -> Path:
+    """One profile per phone; next to the config file unless overridden."""
+    env = os.environ.get("IPHONECTL_DEVICES")
+    return Path(env) if env else config_path().parent / "devices"
+
+
+def client_path() -> Path:
+    """Written by scripts/uxplay-start.sh when a phone starts mirroring."""
+    return Path(os.environ.get("IPHONECTL_CLIENT") or runtime_dir() / "iphone-client.txt")

@@ -10,12 +10,11 @@ import pytest
 from iphonectl.config import Config
 from iphonectl.frames import Frame, FrameSource, VisionError
 from iphonectl.tracker import PointerTracker
-from sim import SimPhone, fast_timing
+from sim import SimPhone, phone_config
 
 
 def make(**phone_kw: object) -> tuple[PointerTracker, SimPhone, Config, list[Config]]:
-    cfg = Config()
-    fast_timing(cfg)
+    cfg = phone_config()
     frames = FrameSource()
     phone = SimPhone(frames, **phone_kw)  # type: ignore[arg-type]
     learned: list[Config] = []
@@ -118,7 +117,7 @@ def run_with_animation(
 
 
 def test_small_animation_does_not_slow_down_moves() -> None:
-    cfg = Config()  # default timing: floor 0.15, quiet 0.10, max_wait 1.2
+    cfg = phone_config(fast=False)  # default timing: floor 0.15, quiet 0.10, max_wait 1.2
     waits, errors = run_with_animation(cfg, [(300, 700), (80, 150), (200, 430)])
     assert waits
     assert max(waits) < cfg.max_wait / 2
@@ -128,7 +127,7 @@ def test_small_animation_does_not_slow_down_moves() -> None:
 
 
 def test_old_behaviour_waits_for_max_wait_with_animation() -> None:
-    cfg = Config()
+    cfg = phone_config(fast=False)
     cfg.settle_pixels = 1  # every changed frame counts, as before
     waits, _ = run_with_animation(cfg, [(300, 700)])
     assert waits
@@ -146,3 +145,38 @@ def test_hover_icon_does_not_teach_a_wrong_size() -> None:
     r = trk.go_to(200, 400)
     assert r.error <= cfg.tol
     assert math.hypot(phone.x - 200, phone.y - 400) <= cfg.tol + 2
+
+
+# ------------------------------------------------------------ other phones and pointer sizes
+
+
+@pytest.mark.parametrize("pointer_d", [40.0, 60.0, 74.0, 110.0])
+def test_other_pointer_sizes_point_without_wiggles(pointer_d: float) -> None:
+    """With the learned pointer size, rings of 40..110 pt are found in single frames."""
+    cfg = phone_config(pointer_d=pointer_d)
+    frames = FrameSource()
+    phone = SimPhone(frames, pointer_d=pointer_d, start=(200.0, 400.0))
+    trk = PointerTracker(cfg, phone, frames)
+    trk.go_to(100, 200)  # the first move searches the pointer
+    for r in trk.bench(5, seed=3):
+        assert r["wiggles"] == 0
+        assert r["error"] <= cfg.tol
+    assert math.hypot(phone.x - trk.pos[0], phone.y - trk.pos[1]) <= 3  # type: ignore[index]
+    assert abs(cfg.pointer_d - pointer_d) <= 0.1 * pointer_d  # not taught a wrong size
+
+
+def test_another_phone_size_and_scale() -> None:
+    """A simulated 402x874 phone with scale 1.6/1.5 (its profile holds those values)."""
+    size = (402, 874)
+    cfg = phone_config(size, scale_x=1.6, scale_y=1.5)
+    frames = FrameSource()
+    phone = SimPhone(frames, size=size, scale=(1.6, 1.5), start=(300.0, 700.0))
+    trk = PointerTracker(cfg, phone, frames)
+    for target in [(201, 437), (30, 60), (380, 850), (120, 300)]:
+        r = trk.go_to(*target)
+        assert r.error <= cfg.tol
+        assert math.hypot(phone.x - target[0], phone.y - target[1]) <= cfg.tol + 2
+    r = trk.go_to(600, 1000)  # off screen: clamped to this phone's screen
+    assert (r.x, r.y) > (390, 860)
+    assert phone.x > 390
+    assert phone.y > 860

@@ -92,8 +92,19 @@ def test_help_lists_all_commands() -> None:
         "view",
         "mcp",
         "raw",
+        "setup",
+        "device",
     ):
         assert cmd in p.stdout
+
+
+def test_help_names_no_model_or_size() -> None:
+    texts = [run_cli(["--help"], {}).stdout]
+    texts += [run_cli([cmd, "--help"], {}).stdout for cmd in ("screenshot", "setup", "device")]
+    for text in texts:
+        for fixed in ("15 Pro", "393", "852"):
+            assert fixed not in text
+    assert "active phone" in texts[0]
 
 
 def test_doctor_permission_fix_mentions_relogin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,3 +120,20 @@ def test_doctor_permission_fix_mentions_relogin(monkeypatch: pytest.MonkeyPatch)
     fix = doctor._serial_fix("could not open port: [Errno 13] Permission denied", "/nonexistent")
     assert "log out and in again" in fix
     assert "newgrp uucp" in fix
+
+
+def test_readme_commands_exist() -> None:
+    """Every `iphonectl <command>` in the README is a real command (and its options)."""
+    import re
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    parser = cli._parser()
+    sub = next(a for a in parser._actions if a.dest == "cmd")
+    commands = sub.choices  # type: ignore[attr-defined]
+    used = set(re.findall(r"iphonectl ([a-z]+)", readme))
+    assert used
+    assert used <= set(commands), used - set(commands)
+    for opt in re.findall(r"iphonectl setup (--[a-z]+)", readme):
+        assert opt in commands["setup"].format_help()
+    for action in re.findall(r"iphonectl device ([a-z]+)", readme):
+        assert action in commands["device"].format_help()
