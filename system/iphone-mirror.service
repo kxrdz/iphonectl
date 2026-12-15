@@ -7,6 +7,8 @@ After=graphical-session.target
 Environment=NO_WINDOW=1
 ExecStart=%h/repos/iphonectl/scripts/uxplay-start.sh
 Restart=on-failure
+# The script exits with UxPlay's status; 143 = stopped by SIGTERM (normal stop)
+SuccessExitStatus=143
 RestartSec=3
 
 [Install]
