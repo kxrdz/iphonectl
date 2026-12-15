@@ -2,8 +2,10 @@
 
 UxPlay (scripts/uxplay-start.sh) overwrites one JPEG file with every frame the
 iPhone sends. The iPhone only sends frames when the screen changes, so "no new
-frame" means "nothing changed". The watcher polls the file's mtime, stores the
-raw bytes with their arrival time and decodes lazily.
+frame" means "nothing changed"; but small animations (the Clock icon's second
+hand) stream frames constantly, so the frame wait can count only frames that
+changed significantly. The watcher polls the file's mtime, stores the raw bytes
+with their arrival time and decodes lazily (only a running wait decodes).
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import io
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +26,11 @@ if TYPE_CHECKING:
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
+# A pixel counts as changed if a channel differs by more than this (ignores
+# re-encoding noise on static content).
+PIXEL_DELTA = 32
+# Recent frames kept, so a wait can find the frame from before its action.
+HISTORY = 8
 
 
 class VisionError(Exception):
@@ -60,6 +68,14 @@ def decode(data: bytes) -> PILImage:
 
 def crop_phone(img: PILImage, screen_w: int, screen_h: int) -> PILImage:
     return img.crop(phone_rect(img.width, img.height, screen_w, screen_h))
+
+
+def changed_pixels(a: Image, b: Image) -> int:
+    """Pixels whose largest per-channel absolute difference exceeds PIXEL_DELTA."""
+    import numpy as np
+
+    diff = np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
+    return int(np.count_nonzero(diff > PIXEL_DELTA))
 
 
 class Frame:
@@ -103,6 +119,7 @@ class FrameSource:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._latest: Frame | None = None
+        self._recent: deque[Frame] = deque(maxlen=HISTORY)
         self._seq = 0
 
     def latest(self) -> Frame | None:
@@ -117,6 +134,7 @@ class FrameSource:
             self._seq += 1
             f = Frame(self._seq, time.time() if t is None else t, data, points)
             self._latest = f
+            self._recent.append(f)
             self._cond.notify_all()
             return f
 
@@ -127,36 +145,69 @@ class FrameSource:
         quiet: float,
         max_wait: float,
         expect_change: bool = False,
+        change_px: int | None = None,
+        size: tuple[int, int] = (393, 852),
     ) -> Frame | None:
         """Newest frame once the screen has settled after an action at t_action.
 
-        Returns when now >= t_action + latency_floor and no frame arrived for
-        `quiet` seconds, and (if expect_change) at least one frame arrived after
-        t_action. Always returns by t_action + max_wait (with the newest frame).
+        Returns when now >= t_action + latency_floor, no significant frame arrived
+        for `quiet` seconds and (if expect_change) at least one significant frame
+        arrived after t_action. Always returns by t_action + max_wait (with the
+        newest frame, significant or not).
+
+        change_px=None: every new frame is significant (arrival only, no decoding).
+        Otherwise a frame is significant if at least `change_px` pixels changed
+        against the frame examined before it, compared at point resolution `size`.
         """
         deadline = t_action + max_wait
+        # Baseline: the newest frame from before the action (frames that arrived
+        # between the action and this call are then compared like later ones).
         with self._cond:
-            while True:
-                now = time.time()
+            recent = list(self._recent)
+        before = [f for f in recent if f.t <= t_action]
+        prev = before[-1] if before else (recent[0] if recent else None)
+        # The baseline's time keeps "quiet after the last frame" on a static screen.
+        # A baseline written after the action (history too short) cannot be
+        # compared with the frame before it, so it counts as a change.
+        t_change = prev.t if prev is not None else None
+        changed = prev is not None and prev.t > t_action
+        while True:
+            with self._cond:
                 f = self._latest
-                if now >= deadline:
-                    return f
-                fresh = f is not None and f.t > t_action
-                if (
-                    f is not None
-                    and now >= t_action + latency_floor
-                    and now - f.t >= quiet
-                    and (fresh or not expect_change)
-                ):
-                    return f
-                # Sleep until the next moment the condition could become true;
-                # a new frame wakes us earlier.
-                wake = t_action + latency_floor
-                if f is not None:
-                    wake = max(wake, f.t + quiet)
-                if wake <= now:
-                    wake = now + quiet
-                self._cond.wait(min(wake, deadline) - now)
+            now = time.time()
+            if now >= deadline:
+                return f
+            if f is not None and f is not prev:
+                # New frame(s): decode and compare outside the lock. Frames that
+                # arrived meanwhile are skipped; their changes are in this diff.
+                significant = (
+                    change_px is None
+                    or prev is None
+                    or changed_pixels(prev.points(*size), f.points(*size)) >= change_px
+                )
+                if significant:
+                    t_change = f.t
+                    changed = changed or f.t > t_action
+                prev = f
+                continue
+            if (
+                f is not None
+                and t_change is not None
+                and now >= t_action + latency_floor
+                and now - t_change >= quiet
+                and (changed or not expect_change)
+            ):
+                return f
+            # Sleep until the next moment the result could change; a new frame
+            # wakes us earlier.
+            wake = t_action + latency_floor
+            if t_change is not None:
+                wake = max(wake, t_change + quiet)
+            if wake <= now:
+                wake = now + quiet
+            with self._cond:
+                if self._latest is f:
+                    self._cond.wait(min(wake, deadline) - now)
 
 
 class FrameWatcher(FrameSource):
