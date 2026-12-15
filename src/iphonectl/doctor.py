@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import grp
 import os
 import shutil
@@ -20,6 +21,34 @@ class Check:
     ok: bool | None  # None = warning
     detail: str
     fix: str = ""
+
+
+def _group_fix(group: str) -> str:
+    """Fix for a missing group: re-login if /etc/group already lists the user."""
+    user = getpass.getuser()
+    try:
+        members = grp.getgrnam(group).gr_mem
+    except KeyError:
+        members = []
+    if user in members:
+        return (
+            f"you are in group {group}, but this login session started before that: "
+            "log out and in again (or reboot). Right now: stop the daemon and run "
+            f"`newgrp {group}`, then `iphonectl daemon` in that shell"
+        )
+    return f"sudo usermod -aG {group} $USER, then log out and in again"
+
+
+def _serial_fix(error: str, port: str) -> str:
+    if "Permission denied" in error:
+        try:
+            group = grp.getgrgid(Path(port).stat().st_gid).gr_name
+        except (OSError, KeyError):
+            group = "uucp"
+        return "the daemon has no access to the port: " + _group_fix(group)
+    if "No such file" in error:
+        return "plug in the ESP32 (USB data cable); check `ls /dev/ttyUSB*`"
+    return "check the USB cable; stop other programs using the port (e.g. a serial monitor)"
 
 
 def _proc_cmdlines(name: str) -> list[str]:
@@ -68,7 +97,7 @@ def run_checks() -> list[Check]:
                     "ESP32",
                     False,
                     str(st.get("esp32_error")),
-                    "check the USB cable; stop other programs using the port",
+                    _serial_fix(str(st.get("esp32_error")), cfg.port),
                 )
             )
         if st.get("connected"):
@@ -115,7 +144,7 @@ def run_checks() -> list[Check]:
                     "serial device",
                     False,
                     f"no read/write access to {port} (group {group})",
-                    f"sudo usermod -aG {group} $USER, then log out and in again",
+                    _group_fix(group),
                 )
             )
 

@@ -94,3 +94,18 @@ def test_help_lists_all_commands() -> None:
         "raw",
     ):
         assert cmd in p.stdout
+
+
+def test_doctor_permission_fix_mentions_relogin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import grp as grp_mod
+
+    from iphonectl import doctor
+
+    class G:
+        gr_mem = ("me",)
+
+    monkeypatch.setattr(doctor.getpass, "getuser", lambda: "me")
+    monkeypatch.setattr(grp_mod, "getgrnam", lambda name: G())
+    fix = doctor._serial_fix("could not open port: [Errno 13] Permission denied", "/nonexistent")
+    assert "log out and in again" in fix
+    assert "newgrp uucp" in fix
