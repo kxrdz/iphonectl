@@ -1,0 +1,11 @@
+[Unit]
+Description=iphonectl daemon (ESP32 serial link, frames, pointer tracker)
+Documentation=file://%h/repos/iphonectl/README.md
+
+[Service]
+ExecStart=%h/.local/bin/iphonectl daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,69 @@
+[project]
+name = "iphonectl"
+version = "2.0.0"
+description = "Control a real iPhone from Linux: AirPlay mirroring in, ESP32 Bluetooth mouse/keyboard out"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "numpy>=2.0",
+    "pillow>=10.0",
+    "pyserial>=3.5",
+    "scipy>=1.14",
+]
+
+[project.scripts]
+iphonectl = "iphonectl.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "pytest-timeout>=2.3",
+    "ruff>=0.8",
+    "shellcheck-py>=0.10",
+    "types-pyserial>=3.5",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF", "PL", "PT", "RET", "ARG",
+    "PTH", "N", "S", "BLE", "TRY", "PERF",
+]
+ignore = [
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004",  # complexity limits / magic values
+    "S101",                                                 # assert in tests
+    "S311",                                                 # random is fine (benchmark targets)
+    "TRY003",                                               # messages in exceptions are fine
+    "PLC0415",                                              # lazy imports keep the client fast
+    "ARG005",                                               # callback signatures are fixed
+    "PLR0917",                                              # detection functions take tuning args
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "ARG", "PLR", "N802"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+mypy_path = "src"
+packages = ["iphonectl"]
+
+[[tool.mypy.overrides]]
+module = ["scipy", "scipy.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 60
+addopts = "-q"

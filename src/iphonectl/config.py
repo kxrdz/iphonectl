@@ -1,0 +1,164 @@
+"""Settings: one JSON file, typed and validated."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import sys
+import tempfile
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any
+
+from . import paths
+
+# Keys the prototype wrote that this version no longer uses. Ignored silently.
+LEGACY_KEYS = {"offset_x", "offset_y", "anchor_x", "anchor_y", "push_n", "vision", "settle"}
+
+
+class ConfigError(ValueError):
+    """A setting has an invalid value."""
+
+
+@dataclass
+class Config:
+    # Hardware
+    port: str = "/dev/ttyUSB0"
+    baud: int = 115200
+    # Screen in iPhone points (iPhone 15 Pro, portrait)
+    screen_w: int = 393
+    screen_h: int = 852
+    # Mouse counts per point for short, paced moves (fixed, measured once)
+    scale_x: float = 1.4
+    scale_y: float = 1.34
+    # Overshoot of long moves (>= 60 pt), learned automatically
+    gain_x: float = 1.0
+    gain_y: float = 1.0
+    # Firmware pacing: counts per report, ms between reports, click length.
+    # Changing step/delay changes iOS acceleration -> scale and gain change too.
+    step: int = 10
+    delay: int = 15
+    clickms: int = 60
+    # Closed loop
+    tol: float = 8.0  # accepted final error in points
+    max_iter: int = 6  # corrections before giving up
+    wiggle: int = 120  # counts for the fallback wiggle (must exceed the pointer size)
+    pointer_d: float = 60.0  # pointer diameter in points, learned from wiggles
+    single_frame: bool = True  # try the single-frame measurement before wiggling
+    # Frame wait (seconds): latency floor, quiet time without new frames, cap
+    latency_floor: float = 0.15
+    quiet: float = 0.10
+    max_wait: float = 1.2
+    # Actions
+    longpress_ms: int = 800
+    doubletap_ms: int = 120
+
+    # ------------------------------------------------------------ validation
+    def validate(self) -> None:
+        checks: list[tuple[bool, str]] = [
+            (self.baud > 0, "baud must be > 0"),
+            (100 <= self.screen_w <= 2000, "screen_w must be 100..2000"),
+            (100 <= self.screen_h <= 3000, "screen_h must be 100..3000"),
+            (0.1 <= self.scale_x <= 10, "scale_x must be 0.1..10"),
+            (0.1 <= self.scale_y <= 10, "scale_y must be 0.1..10"),
+            (0.5 <= self.gain_x <= 2, "gain_x must be 0.5..2"),
+            (0.5 <= self.gain_y <= 2, "gain_y must be 0.5..2"),
+            (1 <= self.step <= 127, "step must be 1..127"),
+            (0 <= self.delay <= 200, "delay must be 0..200"),
+            (10 <= self.clickms <= 1000, "clickms must be 10..1000"),
+            (1 <= self.tol <= 50, "tol must be 1..50"),
+            (1 <= self.max_iter <= 20, "max_iter must be 1..20"),
+            (20 <= self.wiggle <= 400, "wiggle must be 20..400"),
+            (10 <= self.pointer_d <= 200, "pointer_d must be 10..200"),
+            (0 <= self.latency_floor <= 2, "latency_floor must be 0..2"),
+            (0.02 <= self.quiet <= 1, "quiet must be 0.02..1"),
+            (0.2 <= self.max_wait <= 5, "max_wait must be 0.2..5"),
+            (self.max_wait > self.latency_floor, "max_wait must be > latency_floor"),
+            (100 <= self.longpress_ms <= 10000, "longpress_ms must be 100..10000"),
+            (30 <= self.doubletap_ms <= 500, "doubletap_ms must be 30..500"),
+        ]
+        for ok, msg in checks:
+            if not ok:
+                raise ConfigError(msg)
+
+    # ------------------------------------------------------------ access
+    @classmethod
+    def field_names(cls) -> list[str]:
+        return [f.name for f in fields(cls)]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    def set(self, key: str, raw: str | int | float | bool) -> None:
+        """Set one key from a string (CLI) or a typed value; validates."""
+        if key not in self.field_names():
+            raise ConfigError(f"unknown key {key!r}. Valid: {', '.join(self.field_names())}")
+        current = getattr(self, key)
+        value = _coerce(raw, type(current), key)
+        old = current
+        setattr(self, key, value)
+        try:
+            self.validate()
+        except ConfigError:
+            setattr(self, key, old)
+            raise
+
+
+def _coerce(raw: str | int | float | bool, typ: type, key: str) -> Any:
+    if typ is bool:
+        if isinstance(raw, bool):
+            return raw
+        text = str(raw).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"{key}: expected true/false, got {raw!r}")
+    try:
+        if typ is int:
+            if isinstance(raw, float) and not raw.is_integer():
+                raise ConfigError(f"{key}: expected a whole number, got {raw!r}")
+            return int(raw)
+        if typ is float:
+            return float(raw)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{key}: expected {typ.__name__}, got {raw!r}") from None
+    return str(raw)
+
+
+def load(path: Path | None = None, *, warn: bool = True) -> Config:
+    """Load the config; missing file or keys -> defaults; bad values -> ConfigError."""
+    path = path or paths.config_path()
+    cfg = Config()
+    if not path.exists():
+        return cfg
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{path} is not valid JSON: {e}") from None
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} must contain a JSON object")
+    valid = set(Config.field_names())
+    for key, value in data.items():
+        if key in valid:
+            setattr(cfg, key, _coerce(value, type(getattr(cfg, key)), key))
+        elif key not in LEGACY_KEYS and warn:
+            print(f"warning: {path}: unknown key {key!r} ignored", file=sys.stderr)
+    cfg.validate()
+    return cfg
+
+
+def save(cfg: Config, path: Path | None = None) -> None:
+    """Write atomically (temp file + rename), so a crash never leaves half a file."""
+    path = path or paths.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg.to_dict(), f, indent=2)
+            f.write("\n")
+        Path(tmp).replace(path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
