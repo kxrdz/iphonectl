@@ -133,3 +133,16 @@ def test_old_behaviour_waits_for_max_wait_with_animation() -> None:
     waits, _ = run_with_animation(cfg, [(300, 700)])
     assert waits
     assert min(waits) >= cfg.max_wait - 0.02
+
+
+def test_hover_icon_does_not_teach_a_wrong_size() -> None:
+    """A red icon that changes under the pointer must not grow pointer_d (seen on the phone)."""
+    trk, phone, cfg, _ = make(start=(150.0, 400.0), hover_icon=(175, 434), noise=0.5)
+    for _ in range(3):
+        trk.forget()
+        trk.locate()
+        assert math.hypot(trk.pos[0] - phone.x, trk.pos[1] - phone.y) < 3  # type: ignore[index]
+    assert 55 <= cfg.pointer_d <= 65
+    r = trk.go_to(200, 400)
+    assert r.error <= cfg.tol
+    assert math.hypot(phone.x - 200, phone.y - 400) <= cfg.tol + 2

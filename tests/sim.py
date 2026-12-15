@@ -54,6 +54,7 @@ class SimPhone:
         background: np.ndarray | None = None,
         visible: bool = True,
         animation: bool = False,
+        hover_icon: tuple[int, int] | None = None,
     ) -> None:
         self.frames = frames
         self.x, self.y = start
@@ -64,6 +65,9 @@ class SimPhone:
         self.moves: list[tuple[int, int]] = []
         self._render_lock = threading.Lock()
         self.animation = animation
+        # A small red app icon that changes colour while the pointer hovers near
+        # it (like a folder that dims under the pointer on the home screen).
+        self.hover_icon = hover_icon
         self._anim_step = 0
         self._stop = threading.Event()
         self._anim: threading.Thread | None = None
@@ -88,6 +92,10 @@ class SimPhone:
         if self.animation:
             ax = 155 + abs(self._anim_step % 20 - 10)  # 10x10 patch around (160, 520)
             img[515:525, ax : ax + 10] = (200, 200, 200)
+        if self.hover_icon is not None:
+            hx, hy = self.hover_icon
+            near = abs(self.x - hx) < 45 and abs(self.y - hy) < 45
+            img[hy - 6 : hy + 6, hx - 6 : hx + 6] = (255, 110, 100) if near else (190, 40, 40)
         if self.visible:
             draw_ring(img, self.x, self.y)
         return img

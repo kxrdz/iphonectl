@@ -122,9 +122,11 @@ class PointerTracker:
             pair = vision.pointer_pair_red(bp, fp, -direction, c.pointer_d)
             if pair is not None:
                 new = pair[1]
-                if new.x0 > 0 and new.x1 < c.screen_w and new.y0 > 0 and new.y1 < c.screen_h:
-                    self._learn_size(max(new.w, new.h))
-                p = vision.centre(new, c.pointer_d, c.screen_w, c.screen_h)
+                p, dot = vision.ring_centre(fp, bp, new, c.pointer_d)
+                # Learn the size only from a box that is the pointer alone (red UI
+                # that changed under the pointer can merge into it).
+                if dot is not None and vision.clean_ring(new, dot, c.screen_w, c.screen_h):
+                    self._learn_size(dot.ring_d)
                 self._remember(p, f)
                 return p
             loose = vision.pointer_pair(bp, fp, -direction)
