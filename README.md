@@ -86,13 +86,16 @@ The time of a tap goes to waiting for Bluetooth and AirPlay, not to computing
 |---|---|---|
 | CLI start | Python + numpy + Pillow on every call | stdlib-only client; daemon keeps state |
 | frame pipeline | `videorate` 10 fps, can hold the newest frame back | every frame (iPhone sends only changes) |
-| frame wait | fixed 0.35 s | adaptive: floor 0.15 s, then 0.10 s without new frames |
+| frame wait | fixed 0.35 s | adaptive: floor 0.15 s, then 0.10 s without a significantly changed frame (small animations such as the Clock icon do not count) |
 | measuring the pointer | wiggle (2 moves + 2 waits) after most moves | single frame; wiggle only as fallback |
 | blob search | Python flood fill | scipy labelling |
 
 Measure on your phone with `iphonectl bench 20`, then tune:
 `iphonectl config latency_floor 0.1`, `iphonectl config quiet 0.08`. If `bench`
-shows errors or many wiggles, raise them again.
+shows errors or many wiggles, raise them again. If moves take about `max_wait`
+although only a small animation is on screen, raise `settle_pixels` (e.g.
+`iphonectl config settle_pixels 600`); `iphonectl config settle_pixels 1` restores
+the old behaviour (every changed frame counts), `0` goes back to automatic.
 
 ## Settings (`~/.config/iphone-control/config.json`)
 
@@ -104,6 +107,7 @@ shows errors or many wiggles, raise them again.
 | `step`, `delay`, `clickms` | 10, 15, 60 | firmware pacing; changing step/delay changes the scales |
 | `tol`, `max_iter` | 8, 6 | accepted error in points, corrections before giving up |
 | `latency_floor`, `quiet`, `max_wait` | 0.15, 0.10, 1.2 | frame wait in seconds |
+| `settle_pixels` | 0 (auto) | changed pixels that make a frame count as a change in the frame wait; 0 = auto ≈ half a pointer ring (377 at 60 pt), `1` = old behaviour (every changed frame) |
 | `single_frame` | true | measure from one frame before falling back to a wiggle |
 | `pointer_d` | 60 (learned) | pointer diameter in points |
 | `wiggle` | 120 | counts for the fallback wiggle |
