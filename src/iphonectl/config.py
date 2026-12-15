@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import sys
 import tempfile
@@ -50,6 +51,9 @@ class Config:
     latency_floor: float = 0.15
     quiet: float = 0.10
     max_wait: float = 1.2
+    # Changed pixels (at point resolution) that make a frame count as a change
+    # in the frame wait; 0 = auto from pointer_d, 1 = every differing frame
+    settle_pixels: int = 0
     # Actions
     longpress_ms: int = 800
     doubletap_ms: int = 120
@@ -75,12 +79,17 @@ class Config:
             (0.02 <= self.quiet <= 1, "quiet must be 0.02..1"),
             (0.2 <= self.max_wait <= 5, "max_wait must be 0.2..5"),
             (self.max_wait > self.latency_floor, "max_wait must be > latency_floor"),
+            (0 <= self.settle_pixels <= 50000, "settle_pixels must be 0..50000"),
             (100 <= self.longpress_ms <= 10000, "longpress_ms must be 100..10000"),
             (30 <= self.doubletap_ms <= 500, "doubletap_ms must be 30..500"),
         ]
         for ok, msg in checks:
             if not ok:
                 raise ConfigError(msg)
+
+    def settle_threshold(self) -> int:
+        """Changed pixels that make a frame significant (auto: about half a pointer ring)."""
+        return self.settle_pixels or round(2 * math.pi * self.pointer_d)
 
     # ------------------------------------------------------------ access
     @classmethod

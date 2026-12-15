@@ -67,3 +67,31 @@ def test_find_serial_port_falls_back_when_missing() -> None:
     port = find_serial_port("/dev/does-not-exist")
     assert port.startswith("/dev/")
     assert find_serial_port(__file__) == __file__  # an existing path is kept
+
+
+def test_settle_threshold_auto_follows_pointer_d() -> None:
+    cfg = cm.Config()
+    assert cfg.settle_pixels == 0
+    assert cfg.settle_threshold() == 377  # 60 pt pointer
+    cfg.pointer_d = 40.0
+    assert cfg.settle_threshold() == round(2 * 3.141592653589793 * 40)
+    cfg.set("settle_pixels", "1")
+    assert cfg.settle_threshold() == 1  # a fixed value wins
+
+
+@pytest.mark.parametrize("bad", ["-1", "50001"])
+def test_settle_pixels_range(bad: str) -> None:
+    cfg = cm.Config()
+    with pytest.raises(cm.ConfigError, match="settle_pixels"):
+        cfg.set("settle_pixels", bad)
+    assert cfg.settle_pixels == 0
+
+
+def test_config_without_settle_pixels_loads(tmp_path: Path) -> None:
+    p = tmp_path / "c.json"
+    data = cm.Config().to_dict()
+    del data["settle_pixels"]
+    p.write_text(json.dumps(data))
+    cfg = cm.load(p)
+    assert cfg.settle_pixels == 0
+    assert cfg.settle_threshold() == 377

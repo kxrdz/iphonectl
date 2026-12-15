@@ -135,3 +135,96 @@ def test_centre_at_left_edge() -> None:
     x, y = vision.centre(b, 60, 393, 852)
     assert abs(x - 5) <= 1
     assert abs(y - 400) <= 1
+
+
+def icon(img: np.ndarray, x: int, y: int, color: tuple[int, int, int]) -> None:
+    img[y - 6 : y + 6, x - 6 : x + 6] = color
+
+
+def test_changed_red_icon_next_to_ring_does_not_shift_the_centre() -> None:
+    """A red app icon that changes under the pointer (folder dims) merges into the box."""
+    bg = ui_background(badge=None)
+    a = bg.copy()
+    icon(a, 200, 434, (190, 40, 40))
+    draw_ring(a, 100, 400)
+    b = bg.copy()
+    icon(b, 200, 434, (255, 110, 100))  # touches the ring's bottom edge
+    draw_ring(b, 200, 400)
+    pair = vision.pointer_pair_red(a, b, +1)
+    assert pair is not None
+    new = pair[1]
+    assert new.h > 65  # the box is contaminated
+    (x, y), dot = vision.ring_centre(b, a, new, 60.0)
+    assert abs(x - 200) < 1.5
+    assert abs(y - 400) < 1.5
+    assert not vision.clean_ring(new, dot, 393, 852)  # must not teach the size
+
+
+def test_clean_ring_teaches_size() -> None:
+    a, b = frame_with_ring(100, 400), frame_with_ring(200, 400)
+    pair = vision.pointer_pair_red(a, b, +1)
+    assert pair is not None
+    _, dot = vision.ring_centre(b, a, pair[1], 60.0)
+    assert vision.clean_ring(pair[1], dot, 393, 852)
+
+
+def test_fit_ring_when_dot_is_merged_with_red_icon() -> None:
+    bg = ui_background(badge=None)
+    a, b = bg.copy(), bg.copy()
+    icon(b, 200, 390, (255, 110, 100))  # touches the centre dot
+    draw_ring(a, 100, 400)
+    draw_ring(b, 200, 400)
+    mask = vision.red_mask(b) & vision.changed_mask(a, b)
+    assert vision.find_dot(mask) is None
+    pair = vision.pointer_pair_red(a, b, +1)
+    assert pair is not None
+    (x, y), dot = vision.ring_centre(b, a, pair[1], 60.0)
+    assert dot is None
+    assert abs(x - 200) < 1.5
+    assert abs(y - 400) < 1.5
+
+
+def test_find_ring_uses_the_dot_despite_changed_icon() -> None:
+    bg = ui_background(badge=None)
+    before = bg.copy()
+    icon(before, 254, 500, (190, 40, 40))
+    draw_ring(before, 100, 300)
+    after = bg.copy()
+    icon(after, 254, 500, (255, 110, 100))  # touches the ring's right edge
+    draw_ring(after, 220, 500)
+    r = vision.find_ring(after, before, expect=(215, 495))
+    assert r is not None
+    assert abs(r.x - 220) < 1.5
+    assert abs(r.y - 500) < 1.5
+
+
+def test_square_but_too_large_box_does_not_teach_size() -> None:
+    """Changed red content on both sides keeps the box square and centred on the
+    dot, but larger than the ring: it must not teach the pointer size."""
+    bg = ui_background(badge=None)
+    a, b = bg.copy(), bg.copy()
+    draw_ring(a, 100, 400)
+    for x, y in ((200, 356), (200, 444), (156, 400), (244, 400)):
+        icon(a, x, y, (190, 40, 40))
+        icon(b, x, y, (255, 110, 100))  # all four change under the pointer
+    draw_ring(b, 200, 400)
+    pair = vision.pointer_pair_red(a, b, +1)
+    assert pair is not None
+    new = pair[1]
+    assert new.w > 80  # too large
+    assert abs(new.w - new.h) <= 2  # but square
+    (x, y), dot = vision.ring_centre(b, a, new, 60.0)
+    assert dot is not None
+    assert abs(x - 200) < 1.5
+    assert abs(y - 400) < 1.5
+    assert abs(dot.ring_d - 60) <= 3  # measured from the ring alone
+    assert not vision.clean_ring(new, dot, 393, 852)
+
+
+def test_dot_measures_ring_diameter() -> None:
+    a, b = frame_with_ring(100, 400), frame_with_ring(200, 400)
+    pair = vision.pointer_pair_red(a, b, +1)
+    assert pair is not None
+    _, dot = vision.ring_centre(b, a, pair[1], 60.0)
+    assert dot is not None
+    assert abs(dot.ring_d - max(pair[1].w, pair[1].h)) <= 2
